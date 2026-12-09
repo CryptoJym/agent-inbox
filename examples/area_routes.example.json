@@ -1,0 +1,8 @@
+{
+  "routes": [
+    {"area": "billing-payments", "address": "role:job-billing"},
+    {"area": "billing", "address": "role:job-billing"},
+    {"area": "deploy", "address": "role:job-deploy"},
+    {"area": "docs", "address": "role:job-docs"}
+  ]
+}

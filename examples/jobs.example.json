@@ -1,0 +1,17 @@
+{
+  "billing": {
+    "actor": "billing-owner",
+    "runtime": "claude-code",
+    "description": "Single-reader mailbox for billing & invoice reconciliation"
+  },
+  "deploy": {
+    "actor": "deploy-owner",
+    "runtime": "codex",
+    "description": "Single-reader mailbox for CI, releases, and rollbacks"
+  },
+  "docs": {
+    "actor": "docs-owner",
+    "runtime": "gemini",
+    "description": "Single-reader mailbox for docs and public specs"
+  }
+}

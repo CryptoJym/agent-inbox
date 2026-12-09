@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-inbox"
+version = "0.1.0"
+description = "Zero-dependency local-first multi-agent inbox, hash-chained coordination spine, event-driven wake bells, and peer-to-peer needs queues for Claude, Codex, Gemini, Cursor, and Grok."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [{ name = "James Brady" }]
+keywords = [
+    "agents",
+    "mcp",
+    "multi-agent",
+    "coordination",
+    "sqlite",
+    "inbox",
+    "claude-code",
+    "codex",
+    "gemini",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Libraries",
+    "Topic :: System :: Distributed Computing",
+]
+
+[project.scripts]
+agent-hubd = "agent_inbox.spine.hubd:main"
+agent-gated = "agent_inbox.spine.gated:main"
+agent-hub = "agent_inbox.spine.hub_cli:main"
+agent-inbox = "agent_inbox.inbox.cli:main"
+inbox-wait = "agent_inbox.wake.inbox_wait:main"
+claude-inject = "agent_inbox.wake.claude_inject:main"
+claude-wake = "agent_inbox.wake.claude_wake:main"
+codex-inject = "agent_inbox.wake.codex_inject:main"
+job-address = "agent_inbox.wake.job_address:main"
+agent-needs = "agent_inbox.needs.cli:main"
+needs-project = "agent_inbox.spine.needs_projector:main"
+
+[tool.setuptools.packages.find]
+include = ["agent_inbox*"]
+
+[tool.setuptools.package-data]
+"agent_inbox.spine" = ["*.sql"]

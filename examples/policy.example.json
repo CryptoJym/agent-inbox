@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "release_keys": {},
+  "audit_keys": {},
+  "sinks": [
+    {"sink": "pay.out", "class": "H", "custody": true, "dedupe": "key", "target": "to", "units": "cents"},
+    {"sink": "pay.card", "class": "H", "custody": true, "dedupe": "key", "target": "to", "units": "cents"},
+    {"sink": "delete.customer_record", "class": "H", "custody": true, "dedupe": "lookup", "target": "to"},
+    {"sink": "taste.decision", "class": "H", "dedupe": "key", "target": "owner"},
+    {"sink": "pay.refund", "class": "H", "cap_day": 20000, "cap_target_day": 5000, "custody": true, "dedupe": "key", "target": "to", "units": "cents"},
+    {"sink": "text.person", "class": "W", "window_s": 600, "cap_day": 20, "cap_target_day": 3, "lease": "person:{target}", "dedupe": "lookup", "target": "to"},
+    {"sink": "mail.person", "class": "W", "window_s": 600, "cap_day": 20, "cap_target_day": 3, "lease": "person:{target}", "dedupe": "lookup", "target": "to"},
+    {"sink": "internal.*", "class": "F", "dedupe": "key", "target": "to"},
+    {"sink": "canary.key*", "class": "F", "dedupe": "key", "target": "to", "units": "cents"},
+    {"sink": "canary.lookup*", "class": "F", "dedupe": "lookup", "target": "to", "units": "cents"},
+    {"sink": "closed.*", "class": "X"},
+    {"sink": "*", "class": "W", "window_s": 600, "cap_day": 500, "dedupe": "none"}
+  ]
+}

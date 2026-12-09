@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "agent-inbox": {
+      "command": "agent-inbox",
+      "args": [
+        "stdio",
+        "--config",
+        "/path/to/your/state/clients/gemini-builder.credential.config.json"
+      ]
+    }
+  }
+}

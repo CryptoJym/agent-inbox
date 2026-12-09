@@ -1,0 +1,17 @@
+{
+  "enabled": true,
+  "timezone": "America/Denver",
+  "quiet_start_hour": 22,
+  "quiet_end_hour": 6,
+  "apply_to_all": true,
+  "targets": {
+    "role_addresses": ["role:job-billing", "role:job-deploy"],
+    "actor_ids": []
+  },
+  "urgent_rules": {
+    "urgent_senders": ["owner", "operator"],
+    "subject_prefixes": ["[URGENT]", "URGENT:", "[P0]"],
+    "non_urgent_wakeable_sender_prefixes": ["cron-", "sweep-", "watch-", "delegate-worker"],
+    "non_urgent_wakeable_actors": []
+  }
+}

@@ -1,0 +1,7 @@
+[mcp_servers.agent-inbox]
+command = "agent-inbox"
+args = [
+  "stdio",
+  "--config",
+  "/path/to/your/state/clients/codex-builder.credential.config.json",
+]

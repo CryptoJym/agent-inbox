@@ -1,0 +1,62 @@
+{
+  "roles": [
+    {
+      "address": "role:claude",
+      "runtime": "claude-code",
+      "enabled": true,
+      "actors": [],
+      "description": "Shared lease role: whichever Claude session took a turn last holds it. New requests from chats are refused with 409 unless routed to a single-reader job address."
+    },
+    {
+      "address": "role:codex",
+      "runtime": "codex",
+      "enabled": true,
+      "actors": [],
+      "description": "Shared lease role for Codex sessions."
+    },
+    {
+      "address": "role:job-billing",
+      "runtime": "claude-code",
+      "enabled": true,
+      "actors": ["billing-owner"],
+      "description": "Single-reader job address for billing and invoicing."
+    },
+    {
+      "address": "role:job-deploy",
+      "runtime": "codex",
+      "enabled": true,
+      "actors": ["deploy-owner"],
+      "description": "Single-reader job address for releases and production deploys."
+    },
+    {
+      "address": "role:job-docs",
+      "runtime": "gemini",
+      "enabled": true,
+      "actors": ["docs-owner"],
+      "description": "Single-reader job address for documentation and public APIs."
+    }
+  ],
+  "durable_agents": [
+    {
+      "agent_id": "billing-owner",
+      "runtime": "claude-code",
+      "machine": "workstation-1",
+      "display_name": "Billing Owner",
+      "capabilities": ["billing", "reconciliation"]
+    },
+    {
+      "agent_id": "deploy-owner",
+      "runtime": "codex",
+      "machine": "workstation-1",
+      "display_name": "Deploy Owner",
+      "capabilities": ["deploy", "ci"]
+    },
+    {
+      "agent_id": "docs-owner",
+      "runtime": "gemini",
+      "machine": "workstation-1",
+      "display_name": "Docs Owner",
+      "capabilities": ["docs", "specs"]
+    }
+  ]
+}
