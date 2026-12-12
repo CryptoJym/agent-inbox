@@ -154,13 +154,21 @@ def legible(body):
     return int(blob <= 0.5 and words >= 0.3)
 
 
-def _append(hub, sid, kind, body, ref, sig, now, dedup_key=None):
+class VersionConflict(Exception):
+    """A newer event committed before this conditional append."""
+
+
+def _append(hub, sid, kind, body, ref, sig, now, dedup_key=None, unless_key=None):
     if not KIND.match(kind):
         raise Refused("kind is a short lowercase tag: note, break, fix, correction, ruling, proposal, refusal ...")
     if dedup_key is not None:
         existing = hub.execute("SELECT seq, hash, ts, legible FROM log WHERE dedup_key=?", (dedup_key,)).fetchone()
         if existing:
             return existing["seq"], existing["hash"], True, existing["ts"], existing["legible"]
+    # Replay takes precedence over a precondition that changed after the first commit.
+    # Both reads run in the same BEGIN IMMEDIATE transaction as the append.
+    if unless_key is not None and hub.execute("SELECT 1 FROM log WHERE dedup_key=?", (unless_key,)).fetchone():
+        raise VersionConflict
     last = hub.execute("SELECT seq, hash FROM log ORDER BY seq DESC LIMIT 1").fetchone()
     seq, prev = (last["seq"] + 1, last["hash"]) if last else (1, GENESIS)
     bh = sha(body)
@@ -177,9 +185,30 @@ def log_append(hub, sid, kind, body, ref=None, sig=None, now=None, dedup_key=Non
         return seq, h
 
 
-def log_append_idempotent(hub, sid, kind, body, ref=None, sig=None, now=None, dedup_key=None):
+class RequestConflict(Exception):
+    """A request was already committed under a different resource key."""
+
+
+def log_append_idempotent(hub, sid, kind, body, ref=None, sig=None, now=None,
+                          dedup_key=None, unless_key=None, request_key=None):
     with tx(hub):
-        return _append(hub, sid, kind, body, ref, sig, now or now_ms(), dedup_key=dedup_key)
+        # Resource keys (assignment version, grant ID) and caller retry IDs
+        # are independent. Commit both in one transaction across all writers.
+        # Add the index lazily so existing logs need no offline migration.
+        if request_key is not None:
+            if not isinstance(request_key, str) or not request_key or not dedup_key:
+                raise Refused("request_key requires a nonempty string and dedup_key")
+            hub.execute("CREATE TABLE IF NOT EXISTS log_requests ("
+                        "request_key TEXT PRIMARY KEY, seq INTEGER NOT NULL REFERENCES log(seq))")
+            old = hub.execute("SELECT dedup_key FROM log_requests JOIN log USING(seq) WHERE request_key=?",
+                              (request_key,)).fetchone()
+            if old and old["dedup_key"] != dedup_key:
+                raise RequestConflict
+        result = _append(hub, sid, kind, body, ref, sig, now or now_ms(),
+                         dedup_key=dedup_key, unless_key=unless_key)
+        if request_key is not None and not result[2]:
+            hub.execute("INSERT INTO log_requests(request_key,seq) VALUES (?,?)", (request_key, result[0]))
+        return result
 
 
 def log_redact(hub, policy, sid, seq, reason, sig, now=None):

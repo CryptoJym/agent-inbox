@@ -316,6 +316,7 @@ class HubHandler(BaseHTTPRequestHandler):
                     seq, h, deduped, ts, leg = core.log_append_idempotent(
                         self.server.hub, s["sid"], kind, text_body,
                         ref=body.get("ref"), sig=body.get("sig"), dedup_key=body.get("dedup_key"),
+                        unless_key=body.get("unless_key"), request_key=body.get("request_key"),
                     )
                     if not deduped:
                         self.server.cond.notify_all()
@@ -358,6 +359,10 @@ class HubHandler(BaseHTTPRequestHandler):
                 return self._send_json(200, {"released": True, "resource": res, "gen": gen})
 
             return self._send_json(404, {"error": f"unknown route: {path}"})
+        except core.RequestConflict:
+            return self._send_json(409, {"error": "request_conflict"})
+        except core.VersionConflict:
+            return self._send_json(409, {"error": "version_conflict"})
         except core.Refused as exc:
             return self._send_json(403, {"error": str(exc)})
         except sqlite3.IntegrityError as exc:

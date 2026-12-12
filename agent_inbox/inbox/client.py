@@ -191,7 +191,12 @@ class InboxClient:
             code = str(err_obj.get("code") or f"http_{exc.code}")
             msg = str(err_obj.get("message") or raw_err or f"HTTP {exc.code}")
             details = err_obj.get("details") if isinstance(err_obj.get("details"), dict) else None
-            if req_id and exc.code < 500:
+            # The facade may have committed to the spine before losing the reply.
+            # Preserve the same request ID across CLI attempts just as for a timeout.
+            if not is_read and queue_on_transport_error and req_id and exc.code >= 500:
+                self.outbox.put(req_id, operation, params)
+                return {"queued": True, "request_id": req_id, "operation": operation, "error": msg}
+            if req_id and not is_read and exc.code < 500:
                 self.outbox.remove(req_id)
             raise RemoteHubError(code, msg, status=exc.code, details=details) from exc
         except Exception as exc:
@@ -208,6 +213,6 @@ class InboxClient:
                 status=(err or {}).get("status"),
                 details=(err or {}).get("details"),
             )
-        if req_id:
+        if req_id and not is_read:
             self.outbox.remove(req_id)
         return data.get("result") or {}

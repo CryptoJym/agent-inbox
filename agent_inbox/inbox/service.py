@@ -77,6 +77,7 @@ class _InboxHandler(BaseHTTPRequestHandler):
                     "service": "agent-inbox",
                     "version": 1,
                     "backend": f"hubd:{svc.store.hubd_url}",
+                    "projection": svc.store.projection_status(),
                     "generated_at": utc_now(),
                     "uptime_seconds": round(time.monotonic() - svc.started_at, 1),
                 },
