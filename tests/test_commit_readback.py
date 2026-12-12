@@ -189,3 +189,104 @@ class CommitReadback(unittest.TestCase):
         self.assertTrue(
             second["one"].call("discoveries.publish", dict(title="other actor"), "same")["discovery"]["id"]
         )
+
+    def test_real_stdio_host_interleaves_two_clients(self):
+        from agent_inbox.inbox.receipts import digest
+
+        _, clients = self.a
+        for key in ("one", "two"):
+            path = Path(self.files[key])
+            config = json.loads(path.read_text())
+            path.write_text(json.dumps(dict(config, endpoint=clients[key].endpoint)))
+        bindings = self.state / "bindings.json"
+        bindings.write_text(
+            json.dumps(
+                dict(
+                    schema="inbox-thread-bindings/v1",
+                    threads={key: Path(self.files[key]).name for key in ("one", "two")},
+                )
+            )
+        )
+        document = {
+            "rulings": [
+                {
+                    "id": "P1",
+                    "status": "active",
+                    "instruction": {"scope": {"agents": ["one"]}, "text": "Check the version."},
+                }
+            ]
+        }
+        rules = self.state / "procedures.json"
+        rules.write_text(
+            json.dumps(
+                {
+                    "schema": "scoped-instruction-publication/v1",
+                    "document": document,
+                    "document_sha256": digest(document),
+                }
+            )
+        )
+        mid = clients["sender"].call(
+            "messages.send", dict(to="one", subject="Confidential", body="Internal content")
+        )["message"]["id"]
+
+        def call(n, thread, tool="inbox_checkpoint", **args):
+            params = {"name": tool, "arguments": args}
+            if thread is not None:
+                params["_meta"] = {"threadId": thread}
+            return json.dumps({"jsonrpc": "2.0", "id": n, "method": "tools/call", "params": params})
+
+        requests = [
+            call(1, "one"),
+            call(2, "two"),
+            call(3, None, threadId="one"),
+            call(4, "missing"),
+            call(5, "one"),
+            call(6, "two", "inbox_procedure", id="P1"),
+            call(7, "one", "inbox_procedure", id="P1"),
+            call(
+                8,
+                "one",
+                "messages.send",
+                to="sender",
+                body="Hi",
+                client_config=self.files["two"],
+                request_id="same",
+            ),
+            call(
+                9,
+                "two",
+                "inbox_call",
+                operation="messages.send",
+                params={"to": "sender", "body": "Hi"},
+                request_id="same",
+            ),
+            call(10, "one", "messages.poll"),
+            call(11, "two", "messages.poll"),
+        ]
+        output = StringIO()
+        with patch("sys.stdin", StringIO("\n".join(requests) + "\n")), redirect_stdout(output):
+            self.assertEqual(
+                cli.main(["stdio", "--thread-bindings", str(bindings), "--procedures", str(rules)]), 0
+            )
+        results = {r["id"]: r["result"] for r in map(json.loads, output.getvalue().splitlines())}
+        self.assertEqual(len(results), len(requests))
+        self.assertNotIn(str(self.state), output.getvalue())
+
+        def view(n):
+            return results[n]["structuredContent"]
+
+        self.assertEqual([view(i)["actor"] for i in (1, 2, 5)], ["one", "two", "one"])
+        self.assertEqual(view(1)["pending_metadata"]["ids"], [mid])
+        self.assertEqual(view(2)["pending_metadata"]["ids"], [])
+        self.assertNotIn("Confidential", str(results[1]))
+        self.assertNotIn("Internal content", str(results[1]))
+        self.assertEqual(view(1)["procedure_changes"]["updated"], ["P1"])
+        self.assertEqual(view(2)["procedure_changes"]["updated"], [])
+        self.assertNotIn("procedure_changes", view(5))
+        for i in (3, 4, 6):
+            self.assertTrue(results[i]["isError"])
+        self.assertEqual(view(7)["text"], "Check the version.")
+        self.assertEqual([view(i)["message"]["from"] for i in (8, 9)], ["one", "two"])
+        self.assertEqual(view(10)["deliveries"][0]["attempts"], 1)
+        self.assertEqual(view(11)["messages"], [])

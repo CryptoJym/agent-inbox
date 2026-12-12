@@ -119,6 +119,8 @@ class InboxClient:
             cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise ClientError("config_unavailable", f"Cannot read client config {cfg_path}: {exc}") from exc
+        if not isinstance(cfg, dict):
+            raise ClientError("invalid_config", "Client config must be an object")
         endpoint = str(cfg.get("endpoint") or "").strip()
         cred = str(cfg.get("credential_file") or "").strip()
         if not endpoint or not cred:
@@ -131,6 +133,10 @@ class InboxClient:
     def _read_token(self) -> str:
         try:
             data = json.loads(self.credential_file.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("expected a credential object")
+            if data.get("agent_id") and self.config.get("agent_id") and data["agent_id"] != self.config["agent_id"]:
+                raise ClientError("credential_mismatch", "Credential identity differs from the enrolled client")
             tok = str(data.get("token") or "").strip()
             if not tok:
                 raise ValueError("empty token")

@@ -22,6 +22,8 @@ from .auth import DEFAULT_ENDPOINT, DEFAULT_HUBD_URL, DEFAULT_OWNER_ACTOR, DEFAU
 from .client import ClientError, InboxClient
 from .errors import HubError
 from .mcp_server import run_stdio
+from .procedures import ProcedureWatch
+from .thread_clients import ThreadClients
 from .service import HubService, enroll_agent, initialize_state
 
 CALL_RETRY_DELAYS = (1, 2, 4)
@@ -87,7 +89,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_call.add_argument("--retry-delays", default="1,2,4", help="Comma-separated retry delays in seconds (default: 1,2,4)")
 
     p_stdio = sub.add_parser("stdio", help="Run MCP JSON-RPC 2.0 stdio server for an enrolled agent")
-    p_stdio.add_argument("--config", required=True)
+    source = p_stdio.add_mutually_exclusive_group(required=True)
+    source.add_argument("--config", help="One enrolled client for this stdio process")
+    source.add_argument("--thread-bindings", help="Local JSON map from host thread IDs to enrolled clients")
+    p_stdio.add_argument("--procedures", help="Read scoped procedure changes from this local publication")
 
     return p
 
@@ -148,8 +153,9 @@ def _run(args: argparse.Namespace) -> int:
         return 0
 
     if args.command == "stdio":
-        client = InboxClient.from_config(args.config)
-        return run_stdio(client)
+        client = ThreadClients(args.thread_bindings) if args.thread_bindings else InboxClient.from_config(args.config)
+        watch = ProcedureWatch(args.procedures) if args.procedures else None
+        return run_stdio(client, procedures=watch)
 
     if args.command == "serve":
         ts_bind = (args.tailscale_bind or "").strip()
