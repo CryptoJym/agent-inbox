@@ -9,6 +9,7 @@ Usage:
     inbox-wait --as role:builder
     inbox-wait --as role:builder --match deploy-42 --max-wait 300
     inbox-wait status --as role:builder
+    inbox-wait backlog --as role:builder
 
 Off switch: touch <state_dir>/OFF
 """
@@ -30,6 +31,7 @@ import urllib.parse
 import urllib.request
 
 from ..inbox import quiet_hours
+from ..inbox.receipts import event_data
 
 DEFAULT_HUBD_URL = "http://127.0.0.1:7701"
 DEFAULT_STATE_DIR = Path("~/.local/state/agent-inbox/wake").expanduser()
@@ -57,7 +59,7 @@ def identities_for(agent: str, roles_file: Path | None = None) -> set[str]:
             data = json.loads(roles_file.read_text(encoding="utf-8"))
             for row in data.get("roles") or []:
                 addr = row.get("address")
-                if not addr:
+                if not addr or not row.get("enabled", True):
                     continue
                 if agent in (row.get("actors") or []) or agent in (row.get("parents") or []):
                     ids.add(str(addr))
@@ -66,49 +68,57 @@ def identities_for(agent: str, roles_file: Path | None = None) -> set[str]:
     return ids
 
 
+def _page(response: dict, field: str, since: int) -> tuple[int, list[dict]]:
+    """Unfiltered reads must include every sequence number, including non-mail."""
+    head = response.get("head") if isinstance(response, dict) else None
+    rows = response.get(field) if isinstance(response, dict) else None
+    if type(head) is not int or head < since or not isinstance(rows, list):
+        raise ValueError("Invalid inbox page")
+    for seq, row in enumerate(rows, since + 1):
+        if not isinstance(row, dict) or row.get("seq") != seq or seq > head:
+            raise ValueError("Gap in inbox history")
+    return head, rows
+
+
 def fetch_inbox_events(hubd_url: str, since: int = 0) -> tuple[int, list[dict[str, Any]]]:
-    cursor = int(since or 0)
-    head = cursor
-    events: list[dict[str, Any]] = []
+    cursor = since
+    events = []
     while True:
         qs = urllib.parse.urlencode({"since": cursor, "limit": 1000})
         res = _http_json(hubd_url, f"/log?{qs}", timeout=10.0)
-        head = max(head, int(res.get("head") or 0))
-        batch = res.get("entries") or []
+        head, batch = _page(res, "entries", cursor)
+        events.extend(ev for ev in batch if str(ev.get("kind", "")).startswith("inbox."))
+        cursor += len(batch)
+        if cursor == head:
+            return head, events
         if not batch:
-            break
-        for ev in batch:
-            if str(ev.get("kind") or "").startswith("inbox."):
-                events.append(ev)
-        next_cursor = int(batch[-1]["seq"])
-        if next_cursor <= cursor:
-            break
-        cursor = next_cursor
-        if head > 0 and cursor >= head:
-            break
-    return max(head, cursor), events
+            raise ValueError("Incomplete inbox history")
 
 
-def materialize_unread(events: list[dict[str, Any]], agent_ids: set[str], now: float) -> list[dict[str, Any]]:
+def materialize_unread(
+    events: list[dict[str, Any]], agent_ids: set[str], now: float, *, include_older: bool = False,
+) -> list[dict[str, Any]]:
     msgs: dict[str, dict[str, Any]] = {}
-    acked: set[str] = set()
-    cutoff = now - FRESH_SECONDS
+    pending: dict[str, set[str]] = {}
     for ev in events:
-        kind = ev.get("kind") or ""
-        data = ev.get("data")
-        if not isinstance(data, dict):
-            try:
-                data = json.loads(ev.get("body") or "{}")
-            except Exception:
-                continue
+        kind = ev.get("kind")
+        if kind not in ("inbox.message", "inbox.ack"):
+            continue
+        data = event_data(ev)
+        if data is None:
+            if ev.get("body") is None and ev.get("data") is None:
+                continue  # A redacted entry has no readable content.
+            raise ValueError("Unreadable inbox event")
         if kind == "inbox.message":
             mid = str(data.get("message_id") or f"msg_{ev.get('seq')}")
-            recipients = [str(r) for r in (data.get("to") or [])]
-            if not any(r in agent_ids for r in recipients):
+            recipients = agent_ids.intersection(data.get("to") or [])
+            if not recipients:
                 continue
             created = str(data.get("created_at") or "")
-            if created and _epoch(created) < cutoff:
+            when = _epoch(created)
+            if not include_older and (when <= 0 or when < now - FRESH_SECONDS):
                 continue
+            pending[mid] = recipients
             msgs[mid] = {
                 "id": mid,
                 "sender": str(data.get("from") or "unknown"),
@@ -120,13 +130,44 @@ def materialize_unread(events: list[dict[str, Any]], agent_ids: set[str], now: f
                 "quiet": bool(data.get("quiet", False)),
                 "seq": int(ev.get("seq") or 0),
             }
-        elif kind == "inbox.ack":
+        else:
             mid = str(data.get("message_id") or "")
-            rcpt = str(data.get("recipient") or "")
-            actor = str(data.get("actor") or "")
-            if mid and (rcpt in agent_ids or actor in agent_ids or not rcpt):
-                acked.add(mid)
-    return [m for mid, m in msgs.items() if mid not in acked]
+            if mid not in pending:
+                continue
+            # An ACK for a role must not hide a separate direct delivery.
+            if data.get("recipient"):
+                pending[mid].discard(data["recipient"])
+            elif data.get("actor") in agent_ids:
+                pending[mid].clear()  # Legacy ACKs had only the actor.
+    return [msg for mid, msg in msgs.items() if pending[mid]]
+
+
+def _window(row: dict, now: float) -> str:
+    when = _epoch(row["created_at"])
+    if when <= 0:
+        return "unknown"
+    return "older" if when < now - FRESH_SECONDS else "recent"
+
+
+def backlog(agent: str, *, hubd_url: str, roles_file: Path | None = None) -> dict[str, Any]:
+    """Inspect all pending IDs without ringing, polling or claiming deliveries."""
+    head, events = fetch_inbox_events(hubd_url)
+    now = time.time()
+    rows = materialize_unread(events, identities_for(agent, roles_file), now, include_older=True)
+    messages = []
+    for row in rows:
+        when = _epoch(row["created_at"])
+        messages.append({
+            "message_id": row["id"], "kind": row["kind"], "created_at": row["created_at"],
+            "age_minutes": max(0, int((now - when) / 60)) if when > 0 else None,
+            "window": _window(row, now), "wakeable": row["wakeable"],
+        })
+    return {
+        "schema": "inbox-wait-backlog/v1", "recipient": agent, "state": "current", "read_only": True,
+        "cursor_seq": head, "pending": len(messages), "messages": messages,
+        "older": sum(m["window"] == "older" for m in messages),
+        "outside_window_unknown": sum(m["window"] == "unknown" for m in messages),
+    }
 
 
 def should_ring(row: dict[str, Any]) -> bool:
@@ -274,13 +315,11 @@ def wait_for_mail(
                     {"since": cursor, "format": "json", "limit": "500", "timeout": f"{max(0.5, slice_s):.2f}"}
                 )
                 res = _http_json(hubd_url, f"/events?{qs}", timeout=slice_s + 5.0)
-                head = int(res.get("head") or cursor)
-                raw_events = res.get("events") or []
-                if raw_events:
-                    cursor = max(cursor, max(int(ev.get("seq") or 0) for ev in raw_events))
-                elif head > cursor:
-                    cursor, raw_events = fetch_inbox_events(hubd_url, since=cursor)
-                inbox_events = [ev for ev in raw_events if str(ev.get("kind") or "").startswith("inbox.")]
+                head, inbox_events = _page(res, "events", cursor)
+                if cursor + len(inbox_events) < head:
+                    # An ACK on the next page may cancel the very first ring.
+                    head, inbox_events = fetch_inbox_events(hubd_url, since=cursor)
+                cursor = head
                 if inbox_events:
                     rows = materialize_unread(inbox_events, agent_ids, time.time())
                     if rows:
@@ -301,9 +340,10 @@ def bell_status(agent: str, *, hubd_url: str, state_dir: Path, roles_file: Path 
     now = time.time()
     bells_dir = state_dir / "bells"
     rings_dir = state_dir / "rings"
-    _, events = fetch_inbox_events(hubd_url)
+    head, events = fetch_inbox_events(hubd_url)
     live = _live_bells(bells_dir, agent)
-    rows = materialize_unread(events, identities_for(agent, roles_file), now)
+    pending = materialize_unread(events, identities_for(agent, roles_file), now, include_older=True)
+    rows = [r for r in pending if _window(r, now) == "recent"]
     due = [r for r in rows if should_ring(r) and not _ring_path(rings_dir, agent, r["id"]).exists()]
     safe_agent = re.sub(r"[^A-Za-z0-9_.-]", "_", agent)
     rang = [p for p in glob.glob(str(rings_dir / safe_agent / "*")) if now - os.path.getmtime(p) < FRESH_SECONDS]
@@ -316,6 +356,11 @@ def bell_status(agent: str, *, hubd_url: str, state_dir: Path, roles_file: Path 
     return {
         "agent": agent,
         "armed_bells": len(live),
+        "state": "current",
+        "cursor_seq": head,
+        "pending_total": len(pending),
+        "older": sum(_window(r, now) == "older" for r in pending),
+        "outside_window_unknown": sum(_window(r, now) == "unknown" for r in pending),
         "unread_due": len(due),
         "rang_24h": len(rang),
         "rung_unread_over_30m": late,
@@ -325,7 +370,7 @@ def bell_status(agent: str, *, hubd_url: str, state_dir: Path, roles_file: Path 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="inbox-wait", description="Zero-token event-driven Inbox bell over hubd /events.")
-    ap.add_argument("command", nargs="?", choices=["status"])
+    ap.add_argument("command", nargs="?", choices=["status", "backlog"])
     ap.add_argument("--as", dest="agent", required=True, help="Agent or role:* address to watch")
     ap.add_argument("--hubd-url", default=os.environ.get("INBOX_HUBD_URL", DEFAULT_HUBD_URL))
     ap.add_argument("--state-dir", default=os.environ.get("INBOX_WAKE_STATE", str(DEFAULT_STATE_DIR)))
@@ -339,8 +384,17 @@ def main(argv: list[str] | None = None) -> int:
     roles_file = Path(args.roles_file).expanduser() if args.roles_file else None
     qh_path = Path(args.quiet_hours_policy).expanduser() if args.quiet_hours_policy else None
 
-    if args.command == "status":
-        print(json.dumps(bell_status(args.agent, hubd_url=args.hubd_url, state_dir=state_dir, roles_file=roles_file), indent=2))
+    if args.command in ("backlog", "status"):
+        try:
+            if args.command == "backlog":
+                result = backlog(args.agent, hubd_url=args.hubd_url, roles_file=roles_file)
+            else:
+                result = bell_status(args.agent, hubd_url=args.hubd_url, state_dir=state_dir, roles_file=roles_file)
+        except (OSError, TypeError, ValueError, KeyError) as exc:
+            print(json.dumps({"state": "unconfirmed", "recipient": args.agent, "read_only": True,
+                              "error": type(exc).__name__}))
+            return 75
+        print(json.dumps(result, indent=2))
         return 0
 
     words = [w.strip().lower() for w in args.match if w.strip()]

@@ -57,13 +57,35 @@ BELL_PID=$!
 sleep 0.4
 
 echo "5. Sending message from billing-owner -> role:job-deploy (should ring bell in <1s)..."
-MSG_JSON="$(python3 -m agent_inbox.inbox.cli call --config "$WORK/billing.credential.config.json" --operation messages.send --params '{"to":["role:job-deploy"],"kind":"request","scope":"/deploy","subject":"Cut v0.1 release","body":"All checks green; ready to tag.","wakeable":true}')"
+send_example() {
+  python3 -m agent_inbox.inbox.cli call --config "$WORK/billing.credential.config.json" --operation messages.send --request-id quickstart-1 --params '{"to":["role:job-deploy"],"kind":"request","scope":"/deploy","subject":"Cut v0.1 release","body":"All checks green; ready to tag.","wakeable":true}'
+}
+MSG_JSON="$(send_example)"
 MSG_ID="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["message"]["id"])' "$MSG_JSON")"
 wait "$BELL_PID"
 cat "$WORK/bell.out"
 
+echo "Retrying the request and checking for one unread delivery..."
+send_example > "$WORK/retry.json"
+inspect_backlog() {
+  python3 -m agent_inbox.wake.inbox_wait backlog --as role:job-deploy --hubd-url "$HUB_URL"
+}
+inspect_backlog > "$WORK/backlog.json"
+python3 - "$MSG_ID" "$WORK/retry.json" "$WORK/backlog.json" <<'PYTHON'
+import json, sys
+from pathlib import Path
+mid = sys.argv[1]
+retry, backlog = (json.loads(Path(p).read_text()) for p in sys.argv[2:])
+assert retry["deduped"] and retry["message"]["id"] == mid
+assert [m["message_id"] for m in backlog["messages"]] == [mid]
+assert backlog["pending"] == 1 and backlog["read_only"]
+print("Confirmed one message ID and one pending delivery.")
+PYTHON
+
 echo "6. Acknowledging message ${MSG_ID} as deploy-owner..."
 python3 -m agent_inbox.inbox.cli call --config "$WORK/deploy.credential.config.json" --operation messages.ack --params "{\"message_id\":\"${MSG_ID}\",\"state\":\"resolved\"}"
+
+inspect_backlog | python3 -c 'import json, sys; assert json.load(sys.stdin)["pending"] == 0'
 
 echo "7. Filing & closing a direct cross-area need + projecting read-only (0444) Markdown..."
 python3 -m agent_inbox.needs.cli --hubd-url "$HUB_URL" --session-file "$WORK/needs.session.json" add deploy --from billing-owner --what "Tag v0.1.0" --why "Quickstart smoke proof" --done-when "Tag pushed"

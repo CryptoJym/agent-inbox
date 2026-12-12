@@ -11,10 +11,22 @@ inbox-wait --as role:job-deploy --hubd-url http://127.0.0.1:7701
 ```
 
 Under the hood:
-1. Checks `GET /log` once for any already-unread mail from the last 24 hours.
+1. Pages through `GET /log` for any already-unread mail from the last 24 hours.
 2. Enters a zero-CPU long-poll loop against `GET /events?since=<seq>&format=json&timeout=15`.
 3. The instant `hubd` commits a new `inbox.message` event matching the agent (or any of its roles from `role_mailboxes.json`), `cond.notify_all()` wakes the HTTP response in `<100ms`.
 4. `inbox-wait` atomically claims the ring using `os.open(..., O_CREAT | O_EXCL)` under `<state_dir>/rings/<agent>/<message_id>`, prints a concise summary to stdout, and exits `0`—which reactively wakes the parent agent!
+
+### Inspecting pending mail without waking a session
+
+```bash
+inbox-wait backlog --as role:job-deploy
+inbox-wait status --as role:job-deploy
+```
+
+The bell covers the last 24 hours. The backlog includes older and undated unread IDs with age,
+kind and wake preference. These reads leave the ring files and delivery state untouched. A receipt
+for a shared role leaves any separate direct delivery pending. An incomplete log returns
+`state=unconfirmed` and exit code 75. A current result includes the last sequence inspected.
 
 ### Scoping bells with `--match`
 
