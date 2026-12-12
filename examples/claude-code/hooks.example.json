@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "agent-inbox call --config $HOME/.local/state/agent-inbox/clients/claude-builder.credential.config.json --operation messages.list --params '{\"view\":\"pending_metadata\",\"limit\":10}' || true",
+            "command": "python3 \"$INBOX_PENDING_HOOK\" --plain",
             "timeout": 5
           }
         ]

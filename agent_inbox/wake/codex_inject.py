@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """codex-inject: address any stored Codex session thread from outside.
 
-Wraps `codex exec resume <session-id> -` with discovery, live-rollout collision guards,
-writer-lock detection, and JSON receipts.
+Wraps `codex exec resume <session-id> -` with thread discovery and a recent-write
+check based on rollout modification time. JSON receipts include the last 400
+characters of each output stream.
 
 Usage:
     codex-inject list [--since-hours 48] [--cwd SUBSTRING]

@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Reference core of the membrane kernel: the exact transactions hubd and gated run.
-Each function is the body of one endpoint. Python stdlib only. No HTTP, no model, no vendor.
+"""Shared transactions for hubd and gated, plus optional integration helpers.
 
-  hub  = connection to hub.db   (ID, LOG, LEASE)       sole writer: OS user `hub`
-  gate = connection to gate.db  (GATE, STOP, TRIAL)    sole writer: OS user `gate`, which reads hub.db read-only
+hubd writes hub.db for sessions, events and leases. gated reads that database
+and writes gate.db for proposed effects and stops. Signature checks use ssh-keygen.
 """
 import fnmatch, hashlib, json, math, os, re, secrets, sqlite3, subprocess, tempfile, time, zlib
 from collections import Counter
@@ -68,7 +67,7 @@ def tx(db):
 
 
 def verify_sig(policy, namespace, message, sig, key_field="release_keys"):
-    """True iff sig is an OpenSSH signature of message, in this namespace, by a key pinned in the signed policy."""
+    """True iff sig is an OpenSSH signature of message, in this namespace, by a key pinned in the configured policy."""
     if not sig:
         return False
     keys = policy.get(key_field) or policy.get("release_keys") or {}
@@ -262,8 +261,8 @@ def lease_valid(hub, resource, sid, gen, now):
 # ---- GATE ---------------------------------------------------------------------------------------
 
 def rule_for(policy, sink):
-    """The signed baseline rule for this sink, narrowed by the agents' overlay: on every dimension the stricter side wins.
-    Agents can therefore tighten the envelope at will, and nothing they write can widen it."""
+    """Combine the first matching baseline and overlay rules for a sink.
+    Take the stricter class, longer delay and lower applicable caps."""
     first = lambda rules: next((r for r in rules if fnmatch.fnmatchcase(sink, r["sink"])), None)
     base, over = first(policy["sinks"]), first(policy.get("overlay", ()))      # first match wins; the baseline ends with "*"
     if not base:
@@ -280,8 +279,8 @@ def rule_for(policy, sink):
 
 
 def effect_request(gate, hub, policy, token, intent_id, sink, payload, lease=None, now=None):
-    """Ask for an outward effect. Same intent_id and same payload give the same answer, never a second effect.
-    Class, target and units come from the signed policy and the payload. The requester cannot supply them."""
+    """Record an effect or return the existing record for the same intent, sink and payload.
+    The policy supplies the class and selects the payload fields for target and units."""
     now = now or now_ms()
     s = whoami(hub, token)
     rule = rule_for(policy, sink)

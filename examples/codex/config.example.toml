@@ -3,5 +3,5 @@ command = "agent-inbox"
 args = [
   "stdio",
   "--config",
-  "/path/to/your/state/clients/codex-builder.credential.config.json",
+  "/path/to/your/state/clients/deploy-owner.credential.config.json",
 ]

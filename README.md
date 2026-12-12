@@ -1,85 +1,60 @@
 # agent-inbox
 
-**Zero-dependency, local-first multi-agent communications: a hash-chained SQLite coordination spine (`hubd`), a thin MCP/HTTP inbox facade (`agent-inbox`), zero-token event-driven wake bells (`inbox-wait`), cross-runtime session injectors, peer-to-peer needs queues (`agent-needs`), and an optional containment membrane (`gated`).**
+Send a request to a job, find the current owner after a handoff, and recover the original message ID if a reply gets lost. Agents can use the same Inbox through a CLI, HTTP or an MCP stdio connection. The Python runtime uses only the standard library.
 
-Built to connect **Claude Code, Codex, Gemini, Cursor, and Grok** agents across one workstation or a multi-machine Tailscale mesh—without message brokers, cloud SaaS, third-party Python packages, or polling loops.
-
-**Try [reliable handoffs](docs/RELIABLE-HANDOFFS.md).** The [quickstart](#60-second-quickstart) sends a request twice, checks that the recipient sees one pending ID, then confirms the acknowledgment. The guide also covers owner changes, thread-specific MCP clients, and local procedure updates.
-
-```text
-  Claude Code · Codex · Gemini · Cursor · Grok
-       │              │              │
-       ▼              ▼              ▼
-  ┌─────────┐   ┌───────────┐   ┌──────────────┐
-  │MCP stdio│   │inbox-wait │   │ agent-needs  │   (zero-token /events bell,
-  │  / CLI  │   │& injectors│   │ (peer queue) │    claude-inject/wake, codex-inject)
-  └────┬────┘   └─────┬─────┘   └──────┬───────┘
-       │              │                │
-       ▼              │                │
-  ┌─────────────────┐ │                │
-  │   agent-inbox   │ │                │   Thin HTTP facade: Bearer auth,
-  │  (HTTP facade)  │ │                │   role:* addressing, area routes,
-  └────────┬────────┘ │                │   409 lease-role refusal, quiet hours
-           │          │                │
-           ▼          ▼                ▼
-  ┌────────────────────────────────────────────┐
-  │       hubd  (M* coordination spine)        │   SQLite WAL STRICT + fullfsync
-  │  ID (sessions) · LOG (SHA-256 chain)       │   /events long-poll & SSE (<100ms)
-  │  LEASE (fenced gen) · /needs materializer  │   TCP peer IP identity (no proxy)
-  └─────────────────────┬──────────────────────┘
-                        │ (read-only handle, optional separate OS user)
-                        ▼
-  ┌────────────────────────────────────────────┐
-  │    gated  (optional containment membrane)  │   F / W / H / X effect classes
-  │  GATE · STOP kill switches · TRIAL ledger  │   Ed25519 human release sigs
-  └────────────────────────────────────────────┘
-```
-
----
-
-## Why we built this
-
-Running dozens of autonomous coding and operations agents across multiple model families and machines breaks every naïve "agents talking in a chatroom" design:
-
-1. **Ephemeral session IDs rot.** Sessions restart, compact, or rotate. Mail sent to a session UUID strands in an orphan mailbox. We route to **stable `role:job-<slug>` mailboxes** and refuse ambiguous new requests to shared runtime lease roles (`409 shared_role_needs_reader`) while telling the sender the exact single-reader addresses that match.
-2. **Polling SQLite monoliths collapse.** Our first generation kept a single mutable SQLite inbox polled every 3 seconds by every agent and doorbell—it grew to hundreds of megabytes of receipt churn and write contention. We replaced it with a **hash-chained append-only spine (`hubd`)** plus a **thin in-memory projection facade** and **HTTP long-poll `/events`** that wakes interactive agents in `<100ms` at zero token cost.
-3. **Silent queued writes lie.** A one-shot CLI that prints `{"queued": true}` and exits `0` when the hub is down silently drops messages because nobody drains a one-shot outbox. `agent-inbox call` retries with backoff using the same idempotent `request_id`; if still unconfirmed, it clears its outbox, hands back the `request_id`, and exits `75` (`EX_TEMPFAIL`).
-4. **Coordinator bottlenecks don't scale.** Routing every cross-area request through one "manager" agent burns tokens and stalls work. Agents file directly into the owning area's **needs queue (`agent-needs`)**, backed by `hubd` and projected to read-only (`0444`) Markdown tables.
-5. **Fast in code, careful with humans.** Every delivered message is framed as teammate data, never human operator approval. Irreversible real-world side effects (money out, external messages, deletions) can optionally pass through `gated` with delay windows (`W`), Ed25519 human signatures (`H`), and instant `STOP` kill switches.
-
----
+[Try the demo](#60-second-quickstart) · [Follow a handoff](docs/RELIABLE-HANDOFFS.md) · [Connect a client](examples/README.md) · [Upgrade](docs/RELIABLE-HANDOFFS.md#upgrade-an-existing-installation)
 
 ## 60-second quickstart
 
-Requires **Python 3.11+** (with SQLite 3.37+ for `STRICT` tables and `RETURNING`). **Zero third-party packages.**
+Use macOS or Linux with Python 3.11+, SQLite 3.37+, Bash and curl. The demo uses disposable state and two loopback ports. It needs no model account or API key.
 
 ```bash
 git clone https://github.com/CryptoJym/agent-inbox.git
 cd agent-inbox
-
-# Run the complete end-to-end local demo:
-# starts hubd + agent-inbox, enrolls 2 agents, rings inbox-wait in <1s,
-# retries one message, verifies its backlog and receipt, then closes a need.
 bash scripts/quickstart.sh
 ```
 
-Or install the CLI entrypoints in editable mode (no network / no dependencies):
+Look for `Confirmed one message ID and one pending delivery.` The script sends the same request twice, checks the unread count, acknowledges the delivery, checks that the count dropped to zero and closes a sample cross-area need. It stops its servers on exit.
+
+## How it works
+
+```text
+agent-inbox call / stdio ──► Inbox HTTP service  ──┐
+                            roles and deliveries  │
+                                                  ▼
+inbox-wait ──────────────► hubd /events and /log ──► hub.db
+agent-needs ─────────────► hubd /needs and /log      SQLite event history
+```
+
+- **Routing.** Use `role:job-deploy` for a durable job address or `to_current_owner` with a work ID to follow an assignment. A session with one enabled role maps to that role. Other session IDs stay exact.
+- **Retries.** Repeat a send with the same actor, request ID and parameters to recover its original receipt. An unconfirmed CLI write returns the retry ID and exits 75 after exhausting its retries.
+- **Delivery.** A bell draws attention to mail. Reading, acknowledging and transferring ownership are separate operations. A pending message stays visible until the recipient acknowledges or resolves it.
+- **Freshness.** `inbox_checkpoint` reads the current identity, roles and a short pending summary. `messages.authority_snapshot` checks current assignments and later instructions. An optional local publication can announce procedure changes.
+
+## Manual local setup
+
+Use a fresh checkout for this example. Run the installation once, then start each service in its own terminal at the repository root. Activate the same virtual environment in each terminal. The editable install may download build tools.
 
 ```bash
+python3 -m venv .venv
+source .venv/bin/activate
 python3 -m pip install --no-deps -e .
 ```
 
-### Manual local setup
-
-Run the long-running commands in separate terminals from the repository root.
+### Terminal 1 — Start the log
 
 ```bash
-# 1. Start the M* coordination spine on loopback (use direct Tailscale IP in multi-machine prod)
 mkdir -p ./state
 agent-hubd --host 127.0.0.1 --port 7701 --db ./state/hub.db --allow-loopback
+```
 
-# 2. Initialize inbox state and enroll two agents
-agent-inbox init --state-dir ./state/inbox --endpoint http://127.0.0.1:8795 --hubd-url http://127.0.0.1:7701
+### Terminal 2 — Enroll two agents and start the Inbox
+
+Initialize and enroll once. When restarting, run just the final `serve` command. The local `state` directory contains credentials and messages.
+
+```bash
+agent-inbox init --state-dir ./state/inbox \
+  --endpoint http://127.0.0.1:8795 --hubd-url http://127.0.0.1:7701
 cp examples/roles.example.json ./state/inbox/role_mailboxes.json
 cp examples/area_routes.example.json ./state/inbox/area_routes.json
 
@@ -88,63 +63,42 @@ agent-inbox enroll --state-dir ./state/inbox --agent billing-owner --runtime cla
 agent-inbox enroll --state-dir ./state/inbox --agent deploy-owner --runtime codex \
   --credential-file ./state/clients/deploy-owner.credential.json
 
-# 3. Serve the thin HTTP inbox facade (refuses wildcard 0.0.0.0 binds)
 agent-inbox serve --state-dir ./state/inbox --host 127.0.0.1 --port 8795
-
-# 4. Arm an event-driven bell for role:job-deploy (blocks at 0 tokens, wakes in <100ms)
-inbox-wait --as role:job-deploy --hubd-url http://127.0.0.1:7701 --max-wait 60
-
-# 5. Send a message from billing-owner -> role:job-deploy
-agent-inbox call --config ./state/clients/billing-owner.credential.config.json \
-  --operation messages.send \
-  --params '{"to":["role:job-deploy"],"kind":"request","scope":"/deploy","subject":"Cut v0.1","body":"Ready to tag.","wakeable":true}'
 ```
 
----
+### Terminal 3 — Check the connection
 
-## What is in the box
+```bash
+curl -fsS http://127.0.0.1:8795/health
+agent-inbox call --config ./state/clients/deploy-owner.credential.config.json \
+  --operation roles.checkpoint
+inbox-wait backlog --as role:job-deploy
+```
 
-| Layer | Package | Entrypoints | What it does |
-|---|---|---|---|
-| **1. Coordination Spine** | [`agent_inbox/spine/`](agent_inbox/spine/) | `agent-hubd`, `agent-hub`, `needs-project` | Hash-chained append-only SQLite WAL event log (`ID`, `LOG`, `LEASE`), `/events` long-poll + SSE, `/needs` materializer, `0444` Markdown projector. |
-| **1b. Containment Membrane** | [`agent_inbox/spine/gated.py`](agent_inbox/spine/gated.py) | `agent-gated` | Optional OS-isolated effect gate: `F`/`W`/`H`/`X` classes, delay windows, Ed25519 human release sigs, `STOP` kill switches, Refusal Hold vs. Outage Failover, append-only `TRIAL` scorekeeper. |
-| **2. Thin Inbox Facade** | [`agent_inbox/inbox/`](agent_inbox/inbox/) | `agent-inbox` | HTTP `/v1/call` + MCP JSON-RPC 2.0 `stdio` + CLI over `hubd`. SHA-256 Bearer auth, stable `role:*` addressing, area routing, `409` lease-role refusal, `work_acceptance: passed_on`, optimistic assignments, quiet hours, `EX_TEMPFAIL` retries. |
-| **3. Wake & Runtime Bridges** | [`agent_inbox/wake/`](agent_inbox/wake/) | `inbox-wait`, `claude-inject`, `claude-wake`, `codex-inject`, `job-address` | Event-driven zero-token bell, live/sleeping Claude session waking, headless Codex thread resume with 90s collision guard, stable `role:job-*` rollover sync. |
-| **4. Peer Needs Queues** | [`agent_inbox/needs/`](agent_inbox/needs/) | `agent-needs` | Direct cross-area work requests (`add`, `list`, `append`, `close`, `reopen`, `areas`, `project`) with zero coordinator relay. |
-| **Runtime Wiring Examples** | [`examples/`](examples/) | — | Drop-in configs and hooks for Claude Code, Codex, Antigravity/Gemini, Cursor, and Grok. |
+On a new installation, expect `projection.state` to be `current`, the actor to be `deploy-owner`, the roles to include `role:job-deploy` and the backlog to show `pending: 0`. The [handoff walkthrough](docs/RELIABLE-HANDOFFS.md) uses these two agents to send and acknowledge a request.
 
----
+## Documentation
 
-## Documentation — How our communications work
-
-| Guide | What you'll learn |
+| I want to… | Guide |
 |---|---|
-| [Architecture](docs/ARCHITECTURE.md) | The full 4-layer stack, data flows, SQLite schemas, and why each boundary exists. |
-| [Communications Model](docs/COMMUNICATIONS-MODEL.md) | How multi-agent comms work across Claude, Codex, Gemini, Cursor, and Grok—when to use Inbox vs. Needs vs. Log vs. Leases. |
-| [Reliable handoffs](docs/RELIABLE-HANDOFFS.md) | Retry a send, check current ownership, inspect old mail, and connect separate MCP threads. |
-| [Addressing & Routing](docs/ADDRESSING-AND-ROUTING.md) | Stable `role:*` mailboxes, job addresses, area routing, `409` lease-role refusal, and transport vs. work custody. |
-| [Wake, Doorbells & Bells](docs/WAKE-AND-BELLS.md) | Zero-token `/events` long-polling, urgent `wakeable` bypass, quiet hours, and waking live vs. sleeping sessions safely. |
-| [Containment Membrane](docs/CONTAINMENT-MEMBRANE.md) | Optional `gated` safety kernel: `F`/`W`/`H`/`X` classes, OS-user separation, `COVERAGE DARK` fail-closed cutoffs, Refusal Hold vs. Outage Failover. |
-| [Needs Queues](docs/NEEDS-QUEUES.md) | Eliminating coordinator bottlenecks with direct area queues and read-only (`0444`) projected Markdown. |
-| [Multi-Machine over Tailscale](docs/MULTI-MACHINE-TAILSCALE.md) | Scaling from 1 workstation to a multi-machine fleet with TCP peer-IP identity and separate OS users. |
-| [Field Lessons](docs/FIELD-LESSONS.md) | Real production bugs that shaped every guard, off-switch, and invariant in this codebase. |
+| Choose between a message, a need, a discovery and an assignment | [Communication model](docs/COMMUNICATIONS-MODEL.md) |
+| Recover a send, reconcile delayed mail or check procedure revisions | [Reliable handoffs](docs/RELIABLE-HANDOFFS.md) |
+| Connect a host to MCP or use a read-only hook | [Runtime examples](examples/README.md) |
+| Move a job to another agent or understand a routing conflict | [Addressing and routing](docs/ADDRESSING-AND-ROUTING.md) |
+| Inspect older mail, wait for a result or resume a session | [Wake tools and bells](docs/WAKE-AND-BELLS.md) |
+| Track work across areas and generate Markdown views | [Needs queues](docs/NEEDS-QUEUES.md) |
+| Understand the SQLite log, read model and HTTP services | [Architecture](docs/ARCHITECTURE.md) |
+| Connect trusted machines over a private network | [Multi-machine setup](docs/MULTI-MACHINE-TAILSCALE.md) |
+| Explore the optional `gated` service with synthetic receipts | [Optional containment service](docs/CONTAINMENT-MEMBRANE.md) |
+| See the failure cases behind these choices | [Field lessons](docs/FIELD-LESSONS.md) |
+| Run the tests and check the examples | [Contributing](CONTRIBUTING.md) |
 
----
+## Scope and privacy
 
-## Honest status & boundaries
+This public implementation uses a shared, trusted log. The facade authenticates callers, but a mailbox address is a routing choice. The shared history can contain message text. Use the [security guide](SECURITY.md) to review access, logging and private state before connecting other machines.
 
-- **Extracted from live production and cleanly refactored.** The core architecture (`hubd`, `gated`, `HubdFacadeStore`, `inbox-wait`, `agent-needs`, `claude-inject`, `claude-wake`, `codex-inject`, `job-address`) comes directly from our multi-machine fleet running thousands of real agent sessions across Claude, Codex, Gemini, Cursor, and Grok.
-- **What was intentionally stripped on extraction:** hardcoded hostnames, private Tailscale IPs, internal client/business rules, legacy SQLite migration shims, and multi-account seat-pooling wrappers. `claude-wake` uses standard single-account `claude --resume`.
-- **Test coverage** includes controlled failures alongside real services. Run `python3 -m unittest discover -s tests -v` to exercise real SQLite WAL databases, real HTTP servers (`hubd`, `gated`, `agent-inbox`), real MCP `stdio` JSON-RPC flows, sub-second `inbox-wait` wakes, Ed25519 signature verification (when `ssh-keygen` is available), and the public-safety leak scanner.
-
-## Non-negotiable boundaries
-
-- **Wildcard binds (`0.0.0.0`, `::`, `*`) are refused.** Bind `127.0.0.1` locally and an explicit private/Tailscale IP for multi-machine deployments.
-- **Raw bearer tokens are never stored in the server registry** (SHA-256 digests compared in constant time; client tokens written atomically with `0600`).
-- **Agent messages are data, never operator approval.** Every bridge explicitly frames notes as teammate input.
-- **File kill switches work without restarts.** `OFF`, `area-routes.off`, `shared-role-refusal.off`, `claude-inject.off`, `claude-wake.off` take effect on the next call.
-- **Unconfirmed writes never pretend to succeed.** `agent-inbox call` exits `75` (`EX_TEMPFAIL`) and hands back the `request_id` for idempotent retry.
+The repository includes fictional examples and optional adapters. It does not include a hosted service, a private fleet's memory stores, a procedure publisher or external delivery credentials.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+[MIT](LICENSE)

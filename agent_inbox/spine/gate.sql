@@ -1,4 +1,4 @@
--- gate.db : what leaves the building, what is stopped, and what is true.  Sole writer: OS user `gate` (gated).
+-- gate.db records effects, sender receipts, stops and trial data for the optional service.
 -- Every connection sets: PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;
 PRAGMA journal_mode = WAL;
 
@@ -86,5 +86,5 @@ BEGIN SELECT RAISE(ABORT, 'trials are append-only'); END;
 CREATE TRIGGER trial_no_delete BEFORE DELETE ON trial
 BEGIN SELECT RAISE(ABORT, 'trials are append-only'); END;
 
--- META : epoch, hash of the signed policy in force, the agents' tightening overlay. Small.
+-- META stores the overlay, release key custody and other service metadata.
 CREATE TABLE meta ( k TEXT PRIMARY KEY, v TEXT NOT NULL ) STRICT;

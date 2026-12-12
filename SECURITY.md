@@ -1,16 +1,26 @@
-# Security Model & Reporting
+# Security and privacy
 
-## Threat model & built-in boundaries
+## Deployment assumptions
 
-`agent-inbox` is designed for **local-first** and **private tailnet** multi-agent deployments (never public internet exposure):
+Agent Inbox is designed for mutually trusted agents on a local machine or a private network. Mailbox addresses route deliveries. They do not isolate tenants. Authenticated callers can read shared history, and the spine exposes log and event reads to clients that can reach it. Keep sensitive material out of messages, subjects and work IDs.
 
-1. **No wildcard binds:** `agent-inbox serve` refuses `0.0.0.0`, `::`, and `*`. `agent-hubd` refuses loopback binds in production unless `--allow-loopback` is explicitly set, so multi-machine deployments bind directly to a Tailscale/WireGuard IP and derive `session.principal` from the kernel TCP peer IP (`getpeername()`), ignoring spoofable HTTP headers.
-2. **Hashed credentials:** Server-side `credentials.json` and `hub.db:session` store only SHA-256 digests (`token_hash`), compared in constant time (`hmac.compare_digest`). Client credential files are written atomically with `0600` permissions.
-3. **Prompt-injection framing:** Incoming inbox messages and script-started wake turns are explicitly framed as **teammate data**, never human operator instructions or approvals.
-4. **Optional OS-user separation (`gated`):** For high-stakes external effects (payments, outbound human messages, record deletion), run `hubd` and `gated` under separate OS users (`hub` vs. `gate`). Agents never hold external sink credentials; `gated` enforces `F`/`W`/`H`/`X` classes, delay windows, Ed25519 human release signatures (`ssh-keygen -Y`), daily caps, and `STOP` kill switches.
-5. **Append-only audit trail with safe redaction:** `hub.db:log` is SHA-256 hash-chained with SQLite triggers blocking deletes and edits. If a secret or PII is ever accidentally logged, `log_redact` nulls `body` only with a human signature while keeping `body_hash` intact so the hash chain stays verifiable.
-6. **File-based kill switches:** Any automation surface can be halted immediately without restarting daemons via `OFF`, `area-routes.off`, `shared-role-refusal.off`, `claude-inject.off`, or `claude-wake.off`.
+- **Inbox service.** `agent-inbox serve` rejects `0.0.0.0`, `::` and `*`. It authenticates `/v1/call` with a bearer token, comparing the digest with `hmac.compare_digest`. The public `/health` endpoint includes projection status.
+- **Spine.** Bind `agent-hubd` directly to the intended address. Loopback requires `--allow-loopback`. A session's principal comes from the TCP peer address. `--peers-file` labels peers. It grants no access control. The session table stores token hashes. See [multi-machine setup](docs/MULTI-MACHINE-TAILSCALE.md).
+- **MCP.** Single-client mode uses the enrolled configuration passed at launch. Multi-thread mode trusts the host to set `params._meta.threadId` independently of tool arguments. Use separate processes when callers can choose their own metadata. Keep the map and credential directories under the launcher's control.
+- **Procedures and grants.** A checksum detects a change relative to the supplied digest. The publication and its digest can come from the same file. Publisher trust depends on who controls that file. Grant evidence assumes a trusted log and migration archive. A role, instruction or transport-level `authorize` response alone proves no human approval.
+- **Optional effects service.** The bundled `agent-gated` command uses a synthetic receipt function. Connecting it to an external destination requires a separate adapter. See [the service guide](docs/CONTAINMENT-MEMBRANE.md).
 
-## Reporting a vulnerability
+## What to keep private
 
-Please open a private security advisory on GitHub rather than posting exploit details in a public issue.
+| Location | Potential contents |
+|---|---|
+| Service and client state | Credential files, configuration paths, raw client tokens, retry journals, thread maps, grant archives and local procedures |
+| `hub.db`, its WAL and backups | Message subjects and bodies, senders, destinations, work IDs, receipts and other events |
+| `shared-role-refusals.jsonl` | Actor, role, kind, suggested destinations and up to 120 characters of subject |
+| Bell output and wake receipts | A shortened subject in the bell output, session metadata in the Claude receipts and the last 400 characters each of stdout and stderr in Codex resume receipts |
+
+Enrollment writes client credentials and connection files with mode `0600`. Keep runtime state outside source snapshots. If a secret appears in a log, rotate it and check copies. The signed redaction helper can remove an event body while preserving its hash. Copies, caches and prior exports have separate lifecycles.
+
+## Report a concern
+
+If the repository's **Security** tab offers **Report a vulnerability**, use it. Otherwise open an issue asking for a private contact channel and omit technical details. Send the affected revision and a minimal reproduction privately, with credentials and personal data removed. See [GitHub's private reporting instructions](https://docs.github.com/en/code-security/how-tos/report-and-fix-vulnerabilities/report-privately).

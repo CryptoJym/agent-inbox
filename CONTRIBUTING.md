@@ -1,21 +1,32 @@
 # Contributing
 
-Contributions are welcome—especially bug fixes, runtime bridge adapters, tests, and clearer docs.
+Contributions to handoff behavior, runtime adapters, tests and documentation are welcome. The [quickstart](README.md#60-second-quickstart) is a disposable demonstration. The [manual setup](README.md#manual-local-setup) gives you a persistent local pair of agents.
 
-## Design invariants (please preserve these)
+## Check a change
 
-1. **Zero third-party runtime dependencies.** Everything in `agent_inbox/` must stay Python 3.11+ standard library only so any workstation or container can run it without dependency rot.
-2. **Never weaken security boundaries.**
-   - Keep wildcard binds (`0.0.0.0`, `::`, `*`) refused.
-   - Keep raw bearer tokens out of server registries and logs (SHA-256 digests + constant-time compare only).
-   - Keep `hub.db` append-only (`log_no_delete` / redaction-only update trigger) and `gate.db` state transitions enforced by SQLite triggers.
-   - Never add automatic permission-bypass flags to runtime injectors (`codex-inject`, `claude-wake`).
-3. **Keep unconfirmed writes honest.** One-shot CLI operations must never exit `0` when the hub did not confirm a mutation.
-4. **No model- or vendor-specific bias.** Bridges should stay runtime-agnostic and document factual tool interfaces.
-5. **Pass the public-safety audit and full test suite before opening a PR:**
+Use Python 3.11 or newer on macOS or Linux. Run these commands from the repository root.
 
 ```bash
 python3 scripts/audit_public_safety.py
 python3 -m unittest discover -s tests -v
 bash scripts/quickstart.sh
 ```
+
+[The documentation tests](tests/test_documentation.py) check local links and headings, Bash syntax, JSON and TOML examples, routing maps and the output of both hook formats. For behavior changes, also run the affected commands on fresh demo state. An extra unrelated message in the same mailbox helps catch examples that acknowledge the wrong ID.
+
+## Design principles
+
+- Keep the Python runtime on the standard library. Describe host executables and optional integrations separately.
+- Preserve explicit Inbox bind addresses, private token files, digest comparison, the hash-chained event log and SQLite state transitions. Keep runtime injectors compatible with the host's configured permissions.
+- Test a write after a lost reply, across a restart and through a second reader. A retry keeps its request ID and original parameters. The one-shot CLI exits 75 when confirmation is still missing.
+- Keep notification, delivery, assignment and independent verification distinct. An incomplete read should leave the total unconfirmed. Compact checkpoints omit message text and leave attempts unchanged.
+- Use fictional agents and disposable credentials in examples. Review the [privacy inventory](SECURITY.md#what-to-keep-private) before sharing logs or attachments.
+
+## Where to update the docs
+
+| Changed behavior | Reader-facing material |
+|---|---|
+| Routing, assignments, retry receipts or current evidence | [Routing](docs/ADDRESSING-AND-ROUTING.md), [handoffs](docs/RELIABLE-HANDOFFS.md) and [communication model](docs/COMMUNICATIONS-MODEL.md) |
+| MCP tools, thread selection, hooks or procedure changes | [Examples](examples/README.md) and [handoffs](docs/RELIABLE-HANDOFFS.md) |
+| Notification rules, backlog or receipt files | [Wake tools](docs/WAKE-AND-BELLS.md) and [privacy inventory](SECURITY.md) |
+| Endpoints, storage or deployment | [Architecture](docs/ARCHITECTURE.md), [private-network setup](docs/MULTI-MACHINE-TAILSCALE.md) and [README](README.md) |

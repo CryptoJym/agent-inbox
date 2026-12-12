@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """inbox-wait: zero-token event-driven Inbox bell backed by hubd /events.
 
-Long-polls `GET <hubd_url>/events?since=<seq>&format=json&timeout=15` so interactive
-agent sessions wake in <1s (typically <100ms) with zero polling loops and zero local
-database contention.
+Checks recent unread deliveries and long-polls the hub's /events endpoint.
+A local claim coordinates listeners sharing a state directory and address.
+Use backlog to inspect older messages. Ringing does not acknowledge a delivery.
 
 Usage:
-    inbox-wait --as role:builder
-    inbox-wait --as role:builder --match deploy-42 --max-wait 300
-    inbox-wait status --as role:builder
-    inbox-wait backlog --as role:builder
+    inbox-wait --as role:job-deploy
+    inbox-wait --as role:job-deploy --match deploy-42 --max-wait 300
+    inbox-wait status --as role:job-deploy
+    inbox-wait backlog --as role:job-deploy
 
 Off switch: touch <state_dir>/OFF
 """

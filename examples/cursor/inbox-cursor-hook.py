@@ -1,45 +1,49 @@
 #!/usr/bin/env python3
-"""Fail-open Cursor hook: surfaces pending agent-inbox metadata as additional_context.
+"""Return pending IDs for an editor hook, or a plain summary for UserPromptSubmit.
 
-Any error prints `{}` and exits 0 so an unreachable inbox never blocks an editor turn.
-Set `INBOX_CLIENT_CONFIG` to your enrolled Cursor agent credential config JSON.
+Set INBOX_CLIENT_CONFIG to the enrolled client's config. An unavailable server
+or local setup leaves the host turn running. No message is polled or acknowledged.
 """
 
 from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import sys
 
-try:
-    from agent_inbox.inbox.client import InboxClient
-except ImportError:
-    print("{}")
-    raise SystemExit(0)
 
-MAX_CONTEXT_BYTES = 16_384
+def summary() -> str:
+    from agent_inbox.inbox.client import InboxClient
+
+    client = InboxClient.from_config(os.environ["INBOX_CLIENT_CONFIG"], timeout=3.0)
+    page = client.call(
+        "messages.list",
+        {"view": "pending_metadata", "compact": True, "reconcile": True, "limit": 6},
+    )
+    # Older servers can ignore compact mode. Never forward raw response data.
+    if page.get("schema") != "inbox-pending/v1" or page.get("state") != "OK":
+        return "Inbox status is unconfirmed. Check inbox_checkpoint on reconnect."
+    count = int(page["counts"]["pending"])
+    if count == 0:
+        return ""
+    ids = [str(row["id"]) for row in page["messages"][:6]]
+    return (
+        f"Inbox has {count} pending. First IDs are {', '.join(ids)}. "
+        "Read with messages.get and reconcile=true. Check current ownership on delayed work. "
+        "Acknowledge after incorporating each message."
+    )
 
 
 def main() -> int:
-    cfg_path = os.environ.get("INBOX_CLIENT_CONFIG", "")
-    if not cfg_path or not Path(cfg_path).expanduser().is_file():
-        print("{}")
-        return 0
     try:
-        client = InboxClient.from_config(cfg_path, timeout=3.0)
-        res = client.call("messages.list", {"view": "pending_metadata", "limit": 10})
-        msgs = res.get("messages") or []
-        if not msgs:
-            print("{}")
-            return 0
-        lines = ["Pending agent-inbox messages (read via messages.get, then ack via messages.ack):"]
-        for m in msgs:
-            lines.append(f"- {m.get('id')} [{m.get('kind')}] from {m.get('from')}: {m.get('subject')}")
-        text = "\n".join(lines)[:MAX_CONTEXT_BYTES]
-        print(json.dumps({"additional_context": text}))
+        text = summary()
     except Exception:
-        print("{}")
+        text = ""
+    if "--plain" in sys.argv[1:]:
+        if text:
+            print(text)
+    else:
+        print(json.dumps({"additional_context": text} if text else {}))
     return 0
 
 

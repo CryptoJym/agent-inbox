@@ -5,7 +5,7 @@
       "args": [
         "stdio",
         "--config",
-        "/path/to/your/state/clients/gemini-builder.credential.config.json"
+        "/path/to/your/state/clients/docs-owner.credential.config.json"
       ]
     }
   }

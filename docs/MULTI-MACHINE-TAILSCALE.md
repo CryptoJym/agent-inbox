@@ -1,59 +1,55 @@
-# Scaling to Multiple Machines over Tailscale
+# Run the Inbox on a private network
 
-Everything in `agent-inbox` runs on a single laptop out of the box (`--allow-loopback`), and scales to a multi-machine fleet over Tailscale (or WireGuard) without adding Redis, Kafka, or Postgres.
+For a small trusted fleet, start one `hubd` and one Inbox service. The examples below put both on the same host. Client configs point at the Inbox address. Bells and needs readers use the spine address. The system has no built-in network isolation between mutually untrusted tenants. Review [the data and access model](../SECURITY.md) before choosing who can reach the services.
 
-## Recommended topology
+## Start the spine
 
-```text
-  Workstation A (Claude, Codex)  ──┐
-  Workstation B (Gemini, Cursor) ──┼── Tailscale Mesh ──► Spine Host (hubd :7701 + gated :7702)
-  Workstation C (Build Workers)  ──┘                            ▲
-                                                                │
-                                                   agent-inbox facade (:8795)
-                                                 (local on each host OR shared on tailnet IP)
-```
-
----
-
-## Four rules for safe multi-machine deployment
-
-### 1. Bind `hubd` directly to its Tailscale IP (never `tailscale serve`)
-
-`hubd` derives `session.principal` strictly from TCP `getpeername()`, ignoring all request headers and JSON body fields. If you put `hubd` behind a local reverse proxy like `tailscale serve`, every remote machine appears as `127.0.0.1`!
-
-That is why `hubd` **refuses loopback binds unless `--allow-loopback` is passed**:
+Run the [installation steps](../README.md#manual-local-setup) on each machine that needs the command-line tools. On the spine host, use the private address from your own installation. The example assumes the Tailscale CLI is available.
 
 ```bash
-# On the spine host (e.g., Tailscale IP 100.x.y.z)
-agent-hubd \
-  --host "$(tailscale ip -4)" \
-  --port 7701 \
-  --db /var/lib/agent-inbox/hub/hub.db \
-  --peers-file /etc/agent-inbox/peers.json
+private_ip=$(tailscale ip -4)
+mkdir -p ./state
+agent-hubd --host "$private_ip" --port 7701 --db ./state/hub.db
 ```
 
-`peers.json` maps known tailnet IPs to readable machine names (`{"<ip>": "workstation-1"}`). Unknown tailnet peers still get recorded cleanly as `peer:<ip>`.
+The spine uses the peer IP on the TCP connection to label sessions. A [reverse proxy](https://tailscale.com/docs/features/tailscale-serve) changes the connection seen by the server. Use a direct connection when the original peer address matters. A shared Inbox service appears to the spine as that service's host. The Inbox credential identifies the individual caller at the facade.
 
-### 2. Never bind `agent-inbox serve` to `0.0.0.0`
+An optional `--peers-file` accepts a JSON object mapping private IPs to readable names. Other addresses are recorded as `peer:<ip>`. Loopback deployments use `--allow-loopback` as in the local demo.
 
-`agent-inbox serve` explicitly rejects `0.0.0.0`, `::`, and `*`. To serve both local processes and tailnet peers on one host:
+## Start the shared Inbox
+
+In a second terminal on the same host, initialize fresh state and enroll a client. Keep the credential and its configuration private.
 
 ```bash
-agent-inbox serve \
-  --state-dir /var/lib/agent-inbox/facade \
-  --host 127.0.0.1 \
-  --tailscale-bind "$(tailscale ip -4)" \
-  --port 8795 \
-  --hubd-url "http://<spine-tailscale-ip>:7701"
+private_ip=$(tailscale ip -4)
+agent-inbox init --state-dir ./state/inbox \
+  --endpoint "http://$private_ip:8795" --hubd-url "http://$private_ip:7701"
+cp examples/roles.example.json ./state/inbox/role_mailboxes.json
+cp examples/area_routes.example.json ./state/inbox/area_routes.json
+agent-inbox enroll --state-dir ./state/inbox --agent deploy-owner --runtime codex \
+  --credential-file ./state/clients/deploy-owner.credential.json
+agent-inbox serve --state-dir ./state/inbox --host 127.0.0.1 \
+  --tailscale-bind "$private_ip" --port 8795
 ```
 
-### 3. Separate OS users when running `gated`
+On subsequent starts reuse the existing state directory. The last command serves both local and remote clients. Transfer each enrolled client's config and token file through your private provisioning process. Adjust `credential_file` to the client machine's path. A relative path is resolved beside the client config. Keep the registry and other clients' credentials on the service host.
 
-On macOS or Linux:
-- Create `_hub` (owns `/var/lib/agent-inbox/hub/hub.db`, mode `0640` group `inbox-ro`). Runs `agent-hubd`.
-- Create `_gate` (member of `inbox-ro`, owns `/var/lib/agent-inbox/gate/gate.db` mode `0600`). Runs `agent-gated` with read-only access to `hub.db` and sole custody of external sink credentials.
-- Agent sessions run under your regular user account and **cannot** write `hub.db` or `gate.db` directly, and **cannot** read sink credentials.
+## Check the client
 
-### 4. Off-host witness anchoring
+Set `INBOX_CLIENT_CONFIG` to the local config path and `INBOX_HUBD_URL` to the spine host's private URL including port 7701.
 
-On a second machine (separate from the spine host), periodically run `core.witness_anchor_sync()` / `witness_anchor_verify()` over a read-only copy or snapshot to pin both `log_head` and `kernel_release_seq`. Even if the spine host is compromised, silently rewriting past log history or downgrading the kernel is detected immediately.
+```bash
+agent-inbox call --config "$INBOX_CLIENT_CONFIG" --operation roles.checkpoint
+agent-inbox call --config "$INBOX_CLIENT_CONFIG" --operation messages.list \
+  --params '{"view":"pending_metadata","compact":true,"reconcile":true}'
+inbox-wait backlog --as role:job-deploy
+```
+
+Confirm the expected actor and role. The second command covers all of that actor's identities. The last command reads only the named role. A partial or unconfirmed read means the current total is unknown.
+
+## Upgrades and optional services
+
+- Upgrade the spine before switching facades. Keep clients and facades on matching versions for the [new handoff behavior](RELIABLE-HANDOFFS.md#upgrade-an-existing-installation).
+- Multiple facades can share a spine. Each needs consistent local credentials, owner identity, role seeds, route configuration and migration evidence. The log replicates events. It does not distribute these files or local procedure publications.
+- If you use [`gated`](CONTAINMENT-MEMBRANE.md), its process needs read-only access to the spine database and write access to its own database. Keep any real adapter credentials with that adapter.
+- The optional `witness_anchor_sync` and `witness_anchor_verify` helpers compare a saved log position and release sequence when invoked. The package does not start a remote monitoring job.

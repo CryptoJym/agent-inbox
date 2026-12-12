@@ -56,7 +56,7 @@ python3 -m agent_inbox.wake.inbox_wait --as role:job-deploy --hubd-url "$HUB_URL
 BELL_PID=$!
 sleep 0.4
 
-echo "5. Sending message from billing-owner -> role:job-deploy (should ring bell in <1s)..."
+echo "5. Sending message from billing-owner -> role:job-deploy..."
 send_example() {
   python3 -m agent_inbox.inbox.cli call --config "$WORK/billing.credential.config.json" --operation messages.send --request-id quickstart-1 --params '{"to":["role:job-deploy"],"kind":"request","scope":"/deploy","subject":"Cut v0.1 release","body":"All checks green; ready to tag.","wakeable":true}'
 }
@@ -93,4 +93,4 @@ python3 -m agent_inbox.needs.cli --hubd-url "$HUB_URL" --session-file "$WORK/nee
 python3 -m agent_inbox.needs.cli --hubd-url "$HUB_URL" --session-file "$WORK/needs.session.json" project --out-dir "$WORK/needs-md"
 cat "$WORK/needs-md/deploy.md"
 
-echo "Quickstart complete! Zero dependencies, sub-second wake, hash-chained audit trail."
+echo "Quickstart complete! Verified a wake, retry, acknowledgment and needs projection."

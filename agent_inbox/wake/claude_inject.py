@@ -6,9 +6,8 @@ Usage:
     claude-inject "Chat name" --config /path/to/sender.credential.config.json < note.txt
     claude-inject <8-char-session-prefix> --config ... < note.txt
 
-Sends urgent (`wakeable: true`) mail through agent-inbox as your own identity so the
-target chat receives it as a teammate note (never as operator approval) and replies back
-through the inbox.
+Sends wakeable mail through agent-inbox as the configured sender. A listener
+still has to read the delivery. The send receipt does not confirm a reply.
 
 Off switch: touch <state_dir>/claude-inject.off
 Receipts (no bodies): <state_dir>/claude-inject.jsonl

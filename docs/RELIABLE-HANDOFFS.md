@@ -6,7 +6,7 @@ Run `bash scripts/quickstart.sh` from the repository root for a disposable demon
 
 ## Retry a send
 
-For a persistent example, follow the [manual setup](../README.md#manual-local-setup) through step 3. Use fresh demo state and keep both servers running.
+For a persistent example, follow the [manual setup](../README.md#manual-local-setup) through the connection check. Keep both servers running and run the next two blocks in the same shell with the virtual environment active.
 
 ```bash
 billing=./state/clients/billing-owner.credential.config.json
@@ -17,7 +17,9 @@ send_report() {
     --request-id report-42 \
     --params '{"to":"role:job-deploy","kind":"request","scope":"/deploy","subject":"Check build 42","body":"Send the test report.","work_id":"build-42"}'
 }
-send_report
+first=$(send_report)
+printf '%s\n' "$first"
+mid=$(printf '%s\n' "$first" | python3 -c 'import json,sys; print(json.load(sys.stdin)["message"]["id"])')
 send_report
 inbox-wait backlog --as role:job-deploy
 ```
@@ -28,12 +30,13 @@ The receipt identifies the committed write. For the current delivery state, read
 
 ## Read delayed mail
 
+Use the ID captured from the original send. Other mail may have arrived in the meantime.
+Read the snapshot before acknowledging. In this demo the deployment agent incorporates
+the request and records receipt. A later result can record the actual outcome.
+
 ```bash
 agent-inbox call --config "$billing" --operation assignments.assign \
   --request-id assign-42 --params '{"work_id":"build-42","assignee":"role:job-deploy","expected_version":0}'
-
-mid=$(inbox-wait backlog --as role:job-deploy |
-  python3 -c 'import json,sys; print(json.load(sys.stdin)["messages"][0]["message_id"])')
 
 agent-inbox call --config "$deploy" --operation messages.authority_snapshot \
   --params "{\"message_ids\":[\"$mid\"],\"work_ids\":[\"build-42\"]}"
@@ -42,17 +45,19 @@ agent-inbox call --config "$deploy" --operation messages.ack \
   --request-id received-42 --params "{\"message_id\":\"$mid\",\"recipient\":\"role:job-deploy\"}"
 ```
 
-The snapshot reports a single observed log position, current assignments, and references to later instructions addressed to the reader. Use `messages.get` with `reconcile: true` on a referenced ID to read its contents and current grant evidence. Up to eight later references and sixteen linked results appear per message. Truncation flags tell you when more exist.
+The snapshot reports one observed log position, current assignments and references to later instructions addressed to the reader. Check `snapshot.complete`, the returned IDs and `current_assignment.state`. A complete log read can still omit an unknown ID or a message addressed to another reader. Use `messages.get` with `reconcile: true` on a referenced ID to read its contents and current grant evidence. Up to eight later references and sixteen linked results appear per message. Truncation flags tell you when more exist.
 
 | Situation | What to check |
 |---|---|
 | A job has changed hands | A send using `to_current_owner: true`, `work_id` and optionally `expected_assignment_version` targets the recorded owner. Omit `to`. After a version conflict, read the assignment again and decide whether the request still applies. |
 | An agent has read the request | `messages.ack` records incorporation. `assignments.reassign` with `expected_version` transfers ownership. A result can use `reply_to` on an intermediate message and still link back to the original request. |
 | The log is behind or unreachable | `snapshot.complete` is false or the pending view is `PARTIAL`. Retry with `reconcile: true` after reconnecting. The projection in `GET /health` gives the last observed cursor and head. |
-| There is more mail than fits on a screen | Use `messages.list` with `view: "pending_metadata"`, `compact: true` and `reconcile: true`. Pass `next_offset` as `offset` for the next page. If the digest changes between pages, restart at zero. |
+| There is more mail than fits on a screen | Use `messages.list` with `view: "pending_metadata"`, `compact: true` and `reconcile: true`. Read `counts.pending` for the total. Pass `next_offset` as `offset` for the next page until it is null. If the digest changes between pages, restart at zero. |
 | There is no recent bell | `inbox-wait backlog --as role:job-deploy` lists unread IDs across all ages. `inbox-wait status` separates the 24-hour bell window from older mail. Both are read-only. |
 
 Inbox delivery uses durable acknowledgments. The lease API for coordinating exclusive resources on the spine is separate. An acknowledgment for one recipient leaves other recipients' deliveries untouched. Delayed acknowledgments cannot reopen a resolved delivery.
+
+The public MCP bridge asks for a fresh log read by default on `messages.list`, `messages.get`, `messages.poll` and `assignments.list`. CLI and HTTP callers can pass `"reconcile":true` explicitly. `messages.authority_snapshot` always refreshes. A losing send reports a conflict. An earlier successful retry can still refer to the owner at the time it was first delivered.
 
 ## Use one connection per chat
 
@@ -97,13 +102,15 @@ Path("state/current.json").write_text(json.dumps(packet), encoding="utf-8")
 PY
 ```
 
-`inbox_checkpoint` and `messages.poll` read the local file. A notice lists up to six changed or withdrawn IDs per call. Further changes carry over to the next call. Unchanged procedures stay quiet. Use `inbox_procedure` with `{"id":"P1"}` to read the current text. A new stdio process starts a fresh comparison.
+`inbox_checkpoint` and `messages.poll` read the local file. A notice lists up to six changed or withdrawn IDs per call. Further changes carry over to the next call. Unchanged procedures stay quiet. Use `inbox_procedure` with `{"id":"P1"}` to read the current text. A new stdio process starts a fresh comparison. The bridge reads updates when called. It does not launch a background publisher or change a running assignment.
 
 Scopes support `{"global":true}` or exact lists under `agents`, `runtimes` and `machines`. Each specified list must match the enrolled client. A checksum detects a damaged file. Publisher authenticity depends on the operator controlling the file. An unreadable publication leaves the last successful comparison intact.
 
+See [the MCP examples](../examples/README.md#check-for-procedure-updates) for a two-call check of the local publication.
+
 ## Upgrade an existing installation
 
-Upgrade the spine first, then the facade and clients. The atomic check for a change in owner and the cross-operation request lookup need the updated spine. It adds `log_requests` on the first keyed write. Existing messages and discoveries can be matched against their original fields. Old events without a stored request identity cannot provide the full retry guarantee.
+Use a consistent backup of the existing SQLite database and private state before upgrading. Upgrade the spine first, then the facade and clients. The atomic check for a change in owner and the cross-operation request lookup need the updated spine. It adds `log_requests` on the first keyed write. Existing messages and discoveries can be matched against their original fields. Old events without a stored request identity cannot provide the full retry guarantee.
 
 Grant evidence is optional and assumes a trusted spine. Valid evidence traces the instruction sender to the configured owner through unexpired, unrevoked grants. Delegation must cover the action, scope and lifetime. A transport-level `authorize` response alone proves no such chain. An instruction leaves the assignment unchanged.
 

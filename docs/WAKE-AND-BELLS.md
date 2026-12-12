@@ -1,78 +1,52 @@
-# Wake, Doorbells & Bells
+# Waiting for mail and inspecting the backlog
 
-How do you wake an idle agent in under a second without polling SQLite every 3 seconds or burning LLM tokens in a busy-wait loop?
+Use `inbox-wait` when a shell can wait for an event. It reads the spine directly. The default URL is `http://127.0.0.1:7701`. Use `--hubd-url` or `INBOX_HUBD_URL` for another spine. Every invocation of the public CLI takes an explicit `--as` address.
 
-## 1. Zero-token event-driven bell (`inbox-wait`)
-
-Interactive agent runtimes (like Antigravity / Gemini or any agent supporting background shell commands with reactive completion notifications) run `inbox-wait` in the background and stop calling tools:
+## Check pending mail
 
 ```bash
-inbox-wait --as role:job-deploy --hubd-url http://127.0.0.1:7701
-```
-
-Under the hood:
-1. Pages through `GET /log` for any already-unread mail from the last 24 hours.
-2. Enters a zero-CPU long-poll loop against `GET /events?since=<seq>&format=json&timeout=15`.
-3. The instant `hubd` commits a new `inbox.message` event matching the agent (or any of its roles from `role_mailboxes.json`), `cond.notify_all()` wakes the HTTP response in `<100ms`.
-4. `inbox-wait` atomically claims the ring using `os.open(..., O_CREAT | O_EXCL)` under `<state_dir>/rings/<agent>/<message_id>`, prints a concise summary to stdout, and exits `0`—which reactively wakes the parent agent!
-
-### Inspecting pending mail without waking a session
-
-```bash
-inbox-wait backlog --as role:job-deploy
 inbox-wait status --as role:job-deploy
+inbox-wait backlog --as role:job-deploy
 ```
 
-The bell covers the last 24 hours. The backlog includes older and undated unread IDs with age,
-kind and wake preference. These reads leave the ring files and delivery state untouched. A receipt
-for a shared role leaves any separate direct delivery pending. An incomplete log returns
-`state=unconfirmed` and exit code 75. A current result includes the last sequence inspected.
+| Field | Meaning |
+|---|---|
+| `pending_total` in status, `pending` in backlog | All unread message IDs, including quiet and older mail |
+| `older` | Unread IDs created more than 24 hours ago |
+| `outside_window_unknown` | IDs without a usable creation time |
+| `unread_due` in status | Recent mail eligible for a general bell with no local ring claim, before quiet hours or competing filters |
+| `cursor_seq` | Last sequence inspected on the shared log |
 
-### Scoping bells with `--match`
+Backlog shows each ID, kind, creation time, age in minutes, window and wake preference. These reads leave the ring files and deliveries unchanged. An incomplete log returns `state=unconfirmed` and exit 75. A direct delivery can remain pending after a receipt for a role.
 
-When an agent kicks off a specific sub-task (say `deploy-42`) and only wants to wake for replies about that task:
+For a role, use its exact address as above. To include roles when waiting as a named agent, supply `--roles-file ./state/inbox/role_mailboxes.json` or `INBOX_ROLES_FILE`. The bell reads local actor and parent mappings. It does not follow later server-side role edits automatically. Compare with the authenticated `inbox_checkpoint` when a role moves.
+
+## Wait for a notification
 
 ```bash
-inbox-wait --as role:job-deploy --match deploy-42 --max-wait 900
+inbox-wait --as role:job-deploy --max-wait 60
 ```
 
-- Multiple `--match` flags can be passed (each >= 4 chars); matches `id`, `sender`, `subject`, or `work_id`.
-- A general bell (no `--match`) automatically defers messages that match another live `--match` bell on the same address so targeted chats get their own replies cleanly.
-- If the parent shell dies (`os.getppid()` changes), `inbox-wait` exits cleanly with code `4` instead of leaking an orphan process.
-- **Status check:** `inbox-wait status --as role:job-deploy` reports armed bells, unread due count, 24h rings, messages rung >30m ago and still unread, and off-switch state.
-- **Instant off-switch:** `touch <state_dir>/OFF`.
+The bell checks recent unread mail, then waits on `/events`. If the response spans several pages, it catches up before ringing so that a later receipt can cancel the notification. The local ring claim uses exclusive file creation. Two listeners sharing a state directory and address compete for that same claim. Independent machines can each ring once.
 
----
+- A **general bell** considers requests, instructions, results and messages marked `wakeable: true`. A quiet message skips the general bell. The send operation rejects `quiet: true` together with `wakeable: true`.
+- A **targeted bell** such as `inbox-wait --as role:job-deploy --match build-42 --max-wait 900` matches any supplied substring in the ID, sender, subject or work ID. Each filter needs at least four characters. It can match quiet or informational mail. A general bell defers matches claimed by an active filter for the address.
+- Both use the 24-hour window. Undated or older mail remains available through backlog. A successful ring prints the ID, kind, sender and a shortened subject. It leaves the delivery pending until `messages.ack`.
 
-## 2. Waking live vs. sleeping sessions across runtimes
+Exit codes for a waiting bell are 0 for a ring, 2 for timeout, 3 for a short filter, 4 if the parent process has exited and 130 on an interrupt. Its default state directory is `~/.local/state/agent-inbox/wake`. The `OFF` file there pauses the wait loop. A current long poll can finish before the next check.
 
-| Target state | Runtime | Tool | How it works |
-|---|---|---|---|
-| **Interactive chat waiting on tool** | Antigravity / Gemini / shell-capable agent | `inbox-wait` | Long-polls `hubd /events`, prints ring & exits `0` on arrival |
-| **Live Claude Code process** | Claude Code desktop / CLI | `claude-inject` | Sends `wakeable: true` inbox mail as sender's identity so the target rings immediately |
-| **Sleeping Claude Code session** | Claude Code (no live PID) | `claude-wake` | Runs `claude --resume <session-id> -p` with live-process refusal, exclusive `flock`, quiet hours, and teammate-note framing |
-| **Stored Codex thread** | Codex desktop / CLI | `codex-inject` | Runs `codex exec resume <session-id> -` with 90-second live-rollout collision guard and JSON receipts |
-| **Cursor turn** | Cursor | `examples/cursor/inbox-cursor-hook.py` | Fail-open hook surfaces pending metadata in `additional_context` |
+## Quiet hours
 
-### Why every wake tool enforces hard safety rails
+The optional [example policy](../examples/quiet_hours.example.json) uses a local time zone and an overnight window. Set `INBOX_QUIET_HOURS_POLICY` or pass `--quiet-hours-policy` to the bell. A missing or disabled policy leaves notifications active.
 
-- **Live-process collision guard:** `claude-wake` refuses if the session already has a live PID (use `claude-inject`); `codex-inject` refuses if the rollout `.jsonl` changed within 90 seconds unless `--force` is passed.
-- **No permission-bypass escalation:** Neither `codex-inject` nor `claude-wake` injects permission-bypass flags automatically; each resumed session inherits its own configured sandbox/model.
-- **Explicit teammate framing:** Every injected prompt begins with a clear bracketed notice stating that it was delivered by a script from a named teammate, not typed by the human operator and not human approval.
-- **Metadata-only receipts + instant off-switches:** Every wake appends a JSONL receipt (timestamp, sender, session prefix, exit code—never message bodies) and respects `<state_dir>/<tool>.off`.
+For targeted recipients during quiet hours, the bell evaluates the sender, configured urgent phrases in the subject and `wakeable`. The policy can exclude background actors and prefixes from the wakeable exception. The helper accepts a raw `urgent` field, but the public message transport does not carry that field. A quiet-hours deferral leaves the message unread. Recheck the backlog or start a new listener after the window.
 
----
+## Runtime tools and receipts
 
-## 3. Overnight quiet hours (`quiet_hours.py`)
+| Tool | Action | Local output |
+|---|---|---|
+| `claude-inject` | Sends a wakeable Inbox message for a live session or an explicit target. A listener still has to read it. | `claude-inject.jsonl` includes the chat name, address and message ID. |
+| `claude-wake` | Reads the note from stdin and resumes a stored session with a teammate label. It checks for a live process, a per-session lock and quiet hours. | `claude-wake.jsonl` includes the session ID, working directory, return code and elapsed time. |
+| `codex-inject` | Passes the supplied text to `codex exec resume`. A rollout modified within 90 seconds is treated as active. The caller supplies any sender attribution. | One JSON file per invocation under `--receipts-dir`, including up to 400 characters each of standard output and error. |
 
-Agents running 24/7 will happily wake interactive chats at 3 AM for routine cron digests unless you distinguish routine mail from urgent interrupts.
-
-Configure `INBOX_QUIET_HOURS_POLICY=/path/to/quiet-hours-policy.json` (see [`examples/quiet_hours.example.json`](../examples/quiet_hours.example.json)):
-
-- **DST-safe timezone evaluation** via Python's stdlib `zoneinfo.ZoneInfo` (supports overnight windows like `22:00` → `06:00`).
-- **Fail-open when missing or disabled:** No surprise blackouts if the file isn't configured.
-- **Urgent bypass:** Messages bypass quiet hours when:
-  - `urgent: true`, OR
-  - sender is in `urgent_senders` (e.g., `owner`, `operator`), OR
-  - subject contains an urgent prefix (e.g., `[URGENT]`, `URGENT:`, `[P0]`), OR
-  - `wakeable: true` **and** sender is NOT in `non_urgent_wakeable_sender_prefixes` (prevents background cron/watch daemons from waking chats overnight even if they set `wakeable: true`).
+The Claude tools check their respective `claude-inject.off` and `claude-wake.off` files in `--state-dir`, defaulting to `~/.local/state/agent-inbox`. The Codex tool uses a separate receipts directory and has no corresponding file switch. Treat all receipts as private. See [runtime examples](../examples/README.md) for a read-only alternative at ordinary checkpoints.

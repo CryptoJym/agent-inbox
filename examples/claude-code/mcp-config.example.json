@@ -5,7 +5,7 @@
       "args": [
         "stdio",
         "--config",
-        "/path/to/your/state/clients/claude-builder.credential.config.json"
+        "/path/to/your/state/clients/billing-owner.credential.config.json"
       ]
     }
   }

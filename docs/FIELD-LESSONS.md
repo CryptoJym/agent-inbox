@@ -1,74 +1,25 @@
-# Field Lessons
+# Field lessons
 
-Every non-obvious guard in this repository came from a real failure across thousands of live multi-agent sessions. Here are the eight lessons that shaped the code.
+A few repeated failure patterns shaped the Inbox. The checks below let a new installation reproduce the relevant behavior with fictional messages.
 
----
+| What can go wrong | What helps | Where to check |
+|---|---|---|
+| A reply disappears after the log commits a message | Repeat the same request ID, actor and parameters. Compare the returned ID and sequence. | [Lost replies and restarts](../tests/test_commit_readback.py) |
+| Two senders see the same owner while a transfer is in progress | Use the current assignment version. The spine checks for a competing transfer inside the write transaction. | [Concurrent writers](../tests/test_commit_readback.py) |
+| The HTTP process responds while the log is unavailable | Check projection freshness. Treat partial counts and current ownership as unconfirmed. | [Reader recovery](../tests/test_handoffs.py) |
+| A slow reply lands in the wrong chat | Use a job role for durable work. An explicit session maps to a role only when exactly one enabled mapping exists. Unknown and ambiguous sessions keep their full IDs. | [Routing](ADDRESSING-AND-ROUTING.md) |
+| The last chat to use a shared MCP process appears as the next sender | Bind each host thread to its own enrolled client. An unbound host thread has no fallback in that mode. | [Two-client stdio test](../tests/test_commit_readback.py) |
+| A delivery receipt is mistaken for completion | Inspect the current assignment, linked result and verification evidence separately. An acknowledgment for one address leaves other deliveries pending. | [Receipt meanings](COMMUNICATIONS-MODEL.md#what-a-receipt-means) |
+| A backlog page looks empty or old mail stops ringing | Compare the total, digest and page coverage. Use the all-age backlog when a 24-hour bell is silent. | [Backlog and late acknowledgments](../tests/test_backlog.py) |
+| The first page of the event log triggers a stale alarm | Read through the advertised head before ringing. A later page may contain an acknowledgment. | [Paged bell test](../tests/test_backlog.py) |
+| An instruction was revoked or corrected during a long job | Reconcile the grant chain and later instructions for the reader. Check the independent ownership version. | [Grant and correction tests](../tests/test_handoffs.py) |
+| A procedure file is damaged while changes are arriving | Preserve the previous comparison. Read the current source after recovery and carry extra changed IDs into later notices. | [Scoped procedure tests](../tests/test_procedures.py) |
 
-### 1. Polling SQLite monoliths melt; append-only logs + HTTP long-poll fly
+## Small checks that help in practice
 
-**What broke:** Our first inbox stored messages, receipts, assignments, doorbells, and retention metadata in one local SQLite file polled every 3 seconds by dozens of chats and sweep daemons. It grew to **378 MiB** of churning receipts and delivery rows, and wake latency hovered between 3 and 600 seconds.
+- For large assignment tables, filter by `assignee`, request `history:false` and follow the cursor. The current version and `history_count` stay available.
+- A pending metadata page can include subjects in the compatibility view. Use `compact:true` when showing a checkpoint to another tool. The [example hooks](../examples/README.md) display counts and IDs only.
+- A targeted listener can match quiet mail. Test the intended filters and quiet-hours policy with fictional messages. Inspect each tool's [receipt contents](WAKE-AND-BELLS.md#runtime-tools-and-receipts) before sharing diagnostics.
+- A private deployment may have integrations absent from a clean clone. A `--wake` flag on a need requires a subscriber. The [effect simulator](CONTAINMENT-MEMBRANE.md) generates local receipts. A real destination requires its own integration.
 
-**The fix:** Move durable state into `hubd` (an append-only hash-chained SQLite WAL log with in-process `threading.Condition` notifications on `/events`), make `agent-inbox` a thin in-memory projection hydrated from `/log` and tailed via `/events`, and replace polling bells with `inbox-wait` long-polling. Wake latency dropped from seconds/minutes to **`<100ms`** at zero token cost.
-
----
-
-### 2. Never return `{"queued": true}` + exit 0 from a one-shot CLI
-
-**What broke:** When the hub was briefly restarting, our CLI caught the connection error, wrote the mutation to a local outbox file, printed `{"queued": true}`, and exited `0`. Callers assumed delivery succeeded—but nothing ever drained a one-shot CLI's outbox! Worse, read-only calls missing from the read-only allowlist accumulated over 1,200 dead entries in one outbox.
-
-**The fix:**
-- Maintain an explicit `READ_ONLY_OPERATIONS` set so reads never touch any outbox.
-- In `agent-inbox call`, retry unconfirmed mutations after `1s`, `2s`, and `4s` with the exact same `request_id`.
-- If still unconfirmed, remove the outbox entry, print `{"ok": false, "error": {"code": "unconfirmed"}, "request_id": "..."}`, and exit **`75` (`EX_TEMPFAIL`)**. The caller can safely retry with `--request-id` and `hubd` deduplicates on `dedup_key`.
-
----
-
-### 3. Shared runtime roles (`role:claude`, `role:codex`) misroute work
-
-**What broke:** Shared lease roles follow whichever chat of that runtime took a turn last. Over 3 weeks, dozens of new requests to shared roles landed on completely unrelated chats, forcing manual hand-forwarding or confused replies.
-
-**The fix:**
-- Give every durable ownership area a **single-reader `role:job-<slug>` mailbox** (`job-address sync`).
-- Auto-route new requests/notes targeting a shared lease role when their subject/scope names a configured area (`area_routes.json`, most-specific first).
-- Refuse remaining new `request`/`instruction` messages from chat sessions to shared lease roles with **`409 shared_role_needs_reader`**, returning the closest single-reader addresses by word overlap (`closest_by_name`).
-- Mark acknowledgments by a shared lease-role holder as `work_acceptance: "passed_on"` so nobody confuses a receipt with accepted work.
-
----
-
-### 4. Unbounded history arrays break MCP tool response limits
-
-**What broke:** Listing assignments returned each row's full custody history inline. Once the table grew past ~15,000 rows, a single 40-row page exceeded the MCP client's 4 MB response limit (`response_too_large`) and nobody could paginate the table.
-
-**The fix:** `assignments.list` supports `"history": false` (keeping `history_count` and current `state` while dropping the full array) plus server-side `assignee` filtering and cursor pagination.
-
----
-
-### 5. Ephemeral session UUIDs strand replies
-
-**What broke:** Agents naturally replied to the sender's `session-<hash>` ID. By the time a slow build or research task finished, that session had restarted or compacted, leaving the reply unread forever.
-
-**The fix:** `HubdFacadeStore._canonical_recipient()` automatically resolves `session-*` targets upward to their stable `role:*` mailbox, and `job-address sync` keeps `role:job-<slug>` pointed at the current live session across rotations.
-
----
-
-### 6. Daemon `wakeable: true` flags ruin quiet hours
-
-**What broke:** Adding overnight quiet hours with a simple "let `wakeable: true` bypass" still let noisy background watch/sweep scripts wake interactive chats at 3 AM.
-
-**The fix:** `quiet_hours.is_urgent_message()` separates explicit urgent signals (`urgent: true`, `urgent_senders`, `[URGENT]` subject prefixes, and human/peer `wakeable: true`) from `non_urgent_wakeable_sender_prefixes` (`cron-*`, `sweep-*`, `watch-*`, `delegate-worker`).
-
----
-
-### 7. File-based instant kill switches beat config deploys
-
-**What broke:** When a new routing rule or wake script misfired in production, editing code and restarting launchd daemons took precious minutes while loops kept firing.
-
-**The fix:** Every active surface checks a zero-dependency file off-switch on every invocation (`OFF`, `area-routes.off`, `shared-role-refusal.off`, `claude-inject.off`, `claude-wake.off`). `touch` stops it immediately; `rm` turns it right back on.
-
----
-
-### 8. Never model-shop a safety or authority refusal
-
-**What broke:** Automatic failover logic designed for vendor outages (`503`, `429`, timeouts) can accidentally retry a **policy/safety refusal** on another model or session—turning an outage handler into a guardrail bypass.
-
-**The fix:** `core.classify_provider_event()` strictly separates `"refusal"` from `"outage"`. Refusals trigger `core.refusal_hold()`, which blocks `core.outage_failover()` across the entire lineage until a human clears the hold with a signed `membrane-clear` command.
+Run [the quickstart](../README.md#60-second-quickstart) for a complete send, retry, backlog and receipt cycle. The [contributor guide](../CONTRIBUTING.md) lists the automated checks.

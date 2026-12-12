@@ -5,7 +5,7 @@
       "runtime": "claude-code",
       "enabled": true,
       "actors": [],
-      "description": "Shared lease role: whichever Claude session took a turn last holds it. New requests from chats are refused with 409 unless routed to a single-reader job address."
+      "description": "Shared Claude mailbox. Use a job address for work that needs a particular reader."
     },
     {
       "address": "role:codex",

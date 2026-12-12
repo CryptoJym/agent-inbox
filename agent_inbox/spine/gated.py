@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""gated.py — M* containment membrane gate daemon (OS user: gate, sole writer of gate.db).
+"""Optional effect service. The CLI uses a simulated sender that returns synthetic receipts.
 
-Holds a persistent read-only handle on hub.db (separate-OS-user isolation).
-Enforces F/W/H/X effect classes, one_unsettled_per_sink, COVERAGE DARK (15-min cutoff),
-STOP / Refusal Hold (human-clear only), and release_sig -> <1s hubd wake.
+Writes gate.db and opens hub.db read-only. Applies the configured effect classes,
+stops and ledger freshness checks. Hub notifications are best effort.
 Python stdlib only. Requires Python 3.11+ (SQLite 3.37+ for STRICT tables and RETURNING).
 """
 import argparse, fnmatch, json, os, sqlite3, sys, threading, time, urllib.error, urllib.request
@@ -92,7 +91,7 @@ class GateServer(ThreadingHTTPServer):
             return None
 
     def notify_hub(self, kind, body_obj, dedup_key=None):
-        """Post a kernel event to hubd over HTTP (preserving W1 OS isolation) for <1s wakes."""
+        """Try to log a kernel event via hubd, returning its sequence or None."""
         if not self.hub_url:
             return None
         tok = self._ensure_hub_token()
@@ -426,13 +425,13 @@ class GateHandler(BaseHTTPRequestHandler):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="M* gated daemon (sole writer of gate.db)")
+    ap = argparse.ArgumentParser(description="Optional effect service with simulated delivery")
     ap.add_argument("--host", required=True)
     ap.add_argument("--port", type=int, default=7702)
     ap.add_argument("--gate-db", required=True)
     ap.add_argument("--hub-db", required=True, help="Path to hub.db (opened read-only)")
-    ap.add_argument("--policy", required=True, help="Path to signed policy.json")
-    ap.add_argument("--hub-url", default=None, help="Optional hubd URL for <1s wake notifications")
+    ap.add_argument("--policy", required=True, help="Path to local JSON policy, loaded at startup")
+    ap.add_argument("--hub-url", default=None, help="Optional hubd URL for best-effort notifications")
     ap.add_argument("--release-interval", type=float, default=1.0)
     args = ap.parse_args()
     srv = GateServer(args.host, args.port, args.gate_db, args.hub_db, args.policy,

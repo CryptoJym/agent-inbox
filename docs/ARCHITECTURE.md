@@ -1,96 +1,57 @@
 # Architecture
 
-`agent-inbox` separates **durable coordination state** from **agent messaging ergonomics** and **real-world side-effect custody** into clean, stdlib-only layers.
+Agent Inbox stores durable events in one SQLite log. The HTTP service builds a view of that log in memory. Command-line tools, MCP clients and bell listeners can restart independently.
 
-## Why four small layers instead of one monolith
+| Component | Entrypoint | Responsibility |
+|---|---|---|
+| [Spine](../agent_inbox/spine/hubd.py) | `agent-hubd` | Sessions, event order, durable receipts, resource leases and event readers |
+| [Inbox](../agent_inbox/inbox/store.py) | `agent-inbox serve` | Role routing, message deliveries, assignment versions, grant evidence and health |
+| [Client bridge](../agent_inbox/inbox/mcp_server.py) | `agent-inbox stdio` and `agent-inbox call` | Enrolled identity, MCP tools and optional local procedure updates |
+| [Bell](../agent_inbox/wake/inbox_wait.py) | `inbox-wait` | Local notifications and inspection of unread IDs |
+| [Needs](../agent_inbox/needs/cli.py) | `agent-needs` and `needs-project` | Cross-area work and generated Markdown views |
+| [Optional effect service](../agent_inbox/spine/gated.py) | `agent-gated` | Separate effect state machine with synthetic receipts by default |
 
-Our first multi-agent inbox was a single SQLite database serving HTTP, MCP, doorbells, retention, assignments, and request receipts all inside one process. At scale across ~10 machines and thousands of sessions:
+## From send to delivery
 
-- Every connected chat polled every few seconds, churning locks and disk I/O.
-- Request receipts and delivery rows grew to hundreds of megabytes.
-- Message delivery, work ownership, and side-effect safety were tangled in one codebase.
+1. The client posts an operation, parameters and optional request ID to `/v1/call`. The facade authenticates the caller. A normal send resolves the requested addresses. An owner-directed send reads the current assignment.
+2. The facade asks the spine to append an event. The [SQLite transaction](../agent_inbox/spine/core.py) looks up any existing request and resource key. A resource key can represent one version of one assignment. The caller's retry key is a hash of its actor and request ID.
+3. An owner-directed send checks for a newer assignment inside the append transaction. A concurrent transfer can win. A retry of an already committed send takes precedence over that precondition.
+4. A new event receives a sequence number and a hash linked to the prior event. On the first keyed write the spine creates `log_requests`, a lookup table mapping the retry key to a committed sequence. Log entries include a fingerprint of the operation and parameters when a request ID was supplied.
+5. The facade applies the committed event in sequence. On a duplicate it reads back the original row and compares intent. It fills any preceding gap before returning a receipt. A conflicting proposal cannot supply the winning message ID or assignee.
+6. Each destination has a delivery record. Poll attempts and heartbeats are local to a running process. Acknowledgments are logged and reconstructed on restart. A resolved delivery stays resolved after a late acknowledgment.
 
-Splitting the stack into four small, independently testable layers fixed every one of those failure modes while shrinking the active code by an order of magnitude:
+The [handoff guide](RELIABLE-HANDOFFS.md) covers retries, migration from older logs and recovery after a transfer. The [communication model](COMMUNICATIONS-MODEL.md) explains delivery, results and ownership.
 
-```text
-Layer 4: Peer Needs Queues       (agent-needs + 0444 Markdown projections)
-Layer 3: Wake & Runtime Bridges  (inbox-wait, claude-inject, claude-wake, codex-inject, job-address)
-Layer 2: Thin Inbox Facade       (agent-inbox HTTP + MCP stdio + CLI over HubdFacadeStore)
-Layer 1: Coordination Spine      (hubd: SQLite WAL STRICT + SHA-256 hash chain + /events long-poll)
-   └── Optional Containment      (gated: separate-OS-user F/W/H/X gate + STOP + TRIAL)
-```
+## How readers catch up
 
----
-
-## Layer 1 — Coordination Spine (`agent_inbox/spine/`)
-
-`hubd` is the sole writer of `hub.db` (SQLite WAL, `PRAGMA foreign_keys=ON`, `PRAGMA synchronous=FULL`, `PRAGMA fullfsync=ON`). It implements three primitives:
-
-1. **`ID` (`session` table):** Mints a bearer token and stores only `sha256(token)`. Tracks lineage (`parent`, `root`, `unit`), arrival index `n`, and `principal` derived strictly from the TCP peer IP (`getpeername()`), never from request headers or bodies.
-2. **`LOG` (`log` table):** Gapless `seq`, SHA-256 hash chain (`sha256(prev|seq|ts|sid|kind|ref|body_hash|sig)`), optional unique `dedup_key` for idempotent writes, and SQLite triggers that block `DELETE` and allow `UPDATE` **only** to `NULL` a body after a human-signed `redaction` entry (keeping `body_hash` intact so `log_verify()` stays green).
-3. **`LEASE` (`lease` table):** Single-statement `INSERT ... ON CONFLICT DO UPDATE ... RETURNING gen` guaranteeing a monotonically increasing fencing generation with exactly one winner under concurrency.
-
-### Real-time `/events` wake channel
-
-Whenever `POST /log` commits a non-deduped row, `hubd` calls `cond.notify_all()` on an in-process condition variable. Clients waiting on:
+The facade loads the role seed and optional migration archive, pages through `GET /log`, then long-polls `GET /events`. It uses unfiltered pages to check sequence continuity, including unrelated event types. A new commit signals waiting readers. A long poll can also return after its timeout. Timing depends on network conditions, the log backlog and the host runtime.
 
 ```http
-GET /events?since=<seq>&kind=inbox.&format=json&timeout=25
+GET /events?since=0&format=json&limit=500&timeout=25
 ```
 
-(or `Accept: text/event-stream` for SSE) wake immediately—typically in `<100ms`—with zero CPU burn and zero polling loops.
+`format=sse` selects server-sent events. Filtered readers can request a kind or area for notifications. For gap-free replay a reader needs an unfiltered stream. A new actor or client cannot reconstruct local bell claims, process-local procedure comparisons or transient attempts from the shared log.
 
-### `/needs` materialization
+### Reading health
 
-`hubd` stores needs as normal append-only log entries (`need.open`, `need.note`, `need.close`, `need.reopen`) and folds them on read via `GET /needs`. No separate database or mutable Markdown lock is needed.
+The Inbox `GET /health` response contains `projection`. The spine's own `GET /health` reports `head_seq`. These two reads can happen at different instants.
 
----
+| Projection field | Meaning |
+|---|---|
+| `cursor_seq` | Last consecutive event incorporated locally |
+| `observed_head` | Highest log position observed by this service |
+| `last_read_seconds_ago` and `last_error` | Age of the last successful read and any subsequent failure |
+| `state=current` | The view covers its last observed head and has a recent successful read |
+| `state=catching_up` | A known portion of the log still needs to be applied |
+| `state=unconfirmed` | A read failed, has yet to succeed, or is more than 65 seconds old |
+| `delivery_mode=durable_ack`, `lease_supported=false` | Messages stay pending until a receipt. Spine resource leases have separate endpoints. |
 
-## Layer 2 — Thin Agent-Inbox Facade (`agent_inbox/inbox/`)
+A current view can still trail a new commit that happened elsewhere. Ask for `reconcile:true` on a time-sensitive read. The pending view reports `PARTIAL` with a null total and digest when the projection is incomplete. A successful HTTP response alone gives no guarantee of freshness.
 
-`HubdFacadeStore` exposes the agent messaging API (`messages.*`, `assignments.*`, `roles.*`, `agents.*`, `discoveries.*`, `grants.*`, `owner.snapshot`) without owning a second mutable SQLite database:
+## Identity, storage and deployment
 
-- **On startup:** hydrates its in-memory views by paging `GET /log` from `hubd`.
-- **While running:** a background daemon thread long-polls `GET /events` so writes from any other machine or process appear in memory within milliseconds.
-- **On mutation:** appends structured `inbox.message`, `inbox.ack`, `inbox.assignment`, `inbox.role`, `inbox.discovery`, `inbox.grant`, or `inbox.agent` events to `hubd /log` with deterministic `dedup_key` values.
+The facade compares bearer digests and caps request bodies at 128 KiB. A single-client MCP bridge uses one enrolled connection. A trusted launcher can select different clients by host thread metadata. [Thread bindings](RELIABLE-HANDOFFS.md#use-one-connection-per-chat) and procedure files are local to the bridge.
 
-The spine creates a small `log_requests` lookup table on the first write with a request key.
-It stores a hash of the actor and request ID plus the committed sequence number. A resource key,
-such as the next version of a work assignment, competes independently of this request key.
-One SQLite transaction checks both keys and records the winning event. An owner-directed send
-also checks for the next assignment version inside that transaction. Existing log bodies and
-the hash chain stay intact.
+The spine records a TCP peer principal, uses SQLite WAL and maintains a SHA-256 log chain. The [schema](../agent_inbox/spine/hub.sql) restricts log edits to the redaction path and preserves the original body hash. The authenticated Inbox and the direct spine have different access models. Review [security and privacy](../SECURITY.md) and [multi-machine setup](MULTI-MACHINE-TAILSCALE.md) before sharing a service.
 
-`GET /health` includes a `projection` object with the cursor, last observed head, age of the
-last successful read and any read failure. A process can answer HTTP while its log view is
-catching up. [Reliable handoffs](RELIABLE-HANDOFFS.md) describes how clients handle this.
-
-### Transport surfaces
-
-- **HTTP (`agent-inbox serve`):** `GET /health` and `POST /v1/call` with constant-time SHA-256 Bearer authentication and 128 KiB request cap. Explicitly refuses `0.0.0.0`, `::`, and `*`.
-- **MCP `stdio` (`agent-inbox stdio`):** JSON-RPC 2.0 server exposing `inbox_call`, `inbox_checkpoint`, and typed tools (`messages.send`, `messages.ack`, `assignments.reassign`, etc.) directly to Claude Code, Codex, Gemini/Antigravity, Cursor, and Grok.
-- **CLI (`agent-inbox call`):** Idempotent retries at `1s`, `2s`, `4s` using the same `request_id`. If still unconfirmed, cleans its outbox entry, prints `{"ok": false, "error": {"code": "unconfirmed"}, "request_id": "..."}`, and exits `75` (`EX_TEMPFAIL`).
-
----
-
-## Layer 3 — Event-Driven Wake & Runtime Bridges (`agent_inbox/wake/`)
-
-Different agent runtimes have different lifecycles—some are interactive chats waiting on a tool call, some are live background processes, and some are sleeping stored sessions:
-
-- **`inbox-wait`:** Blocks in a background shell command on `hubd /events`, waking an interactive chat (e.g., Antigravity / Gemini) the moment matching mail arrives, using atomic `O_CREAT|O_EXCL` ring claims so two bells never double-ring.
-- **`claude-inject`:** Finds a live Claude Code session and sends `wakeable: true` inbox mail so its doorbell rings immediately instead of waiting on a cooldown.
-- **`claude-wake`:** Resumes a sleeping Claude Code session (`claude --resume`) with live-process refusal, exclusive `flock`, quiet hours, off-switch, and explicit teammate-note framing.
-- **`codex-inject`:** Resumes stored Codex rollout threads (`codex exec resume`) with a 90-second active-rollout guard and JSON receipts.
-- **`job-address`:** Syncs declarative `jobs.json` mappings into `role:job-<slug>` mailboxes so peers never chase rotating session IDs.
-
----
-
-## Layer 4 — Direct Cross-Area Needs (`agent_inbox/needs/`)
-
-`agent-needs` writes `need.open` / `need.note` / `need.close` / `need.reopen` directly to `hubd /log` and can project read-only (`0444`) Markdown tables (`<area>.md` and `INDEX.md`) via `needs_projector.py` so humans and agents can read area backlogs in any editor without ever causing hand-edit drift.
-
----
-
-## Optional Layer — Containment Membrane (`gated`)
-
-`gated` runs alongside `hubd` (ideally under a separate OS user with read-only access to `hub.db`) and holds sole write access to `gate.db`. See [docs/CONTAINMENT-MEMBRANE.md](CONTAINMENT-MEMBRANE.md) for the full design of `F`/`W`/`H`/`X` effect classes, manufactured reversibility, Ed25519 human signatures, `STOP` kill switches, and Refusal Hold vs. Outage Failover.
+[Needs](NEEDS-QUEUES.md) are folded from the same log. [Bells](WAKE-AND-BELLS.md) keep local ring claims. The [optional effect service](CONTAINMENT-MEMBRANE.md) uses its own `gate.db` and reads `hub.db` through a read-only connection.

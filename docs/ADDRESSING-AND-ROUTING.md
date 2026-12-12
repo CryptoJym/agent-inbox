@@ -1,89 +1,48 @@
-# Addressing & Routing
+# Addressing and routing
 
-If you only steal one set of ideas from this repo, steal **stable role addressing + area routing + lease-role refusal**. Most multi-agent messaging failures aren't transport bugs—they're addressing bugs.
+Choose a stable job address for a known reader. Use an assignment when the job may change hands between deciding to send and saving the message.
 
-## Three kinds of addresses
+| Destination | How the facade routes it |
+|---|---|
+| `role:job-deploy` | The role stays stable across rotations. The [example seed](../examples/roles.example.json) maps it to `deploy-owner`. |
+| `session-…` | Exactly one enabled role for that session selects the role. With zero or several, the full session ID stays intact. Prefixes shared by two sessions do not collapse them into one mailbox. |
+| `role:claude` or `role:codex` | The example shared roles have empty actor lists. A configured holder can be recorded, but an empty list alone does not select a live reader. |
+| `to_current_owner: true` and `work_id` | Omit `to`. The server reads the active assignment and keeps its recorded destination through routing. |
 
-| Address shape | Example | Stability | Who reads it |
-|---|---|---|---|
-| **Ephemeral session ID** | `session-9f81c2...` | Dies on restart/compaction | One chat. A session with exactly one enabled role routes there. Unmapped or ambiguous IDs stay exact, even if two sessions share a prefix. |
-| **Shared lease role** | `role:claude`, `role:codex` | Durable name, floating reader | Whichever session of that runtime took a turn last (`actors: []`). Useful for passive notes/broadcasts, dangerous for new work requests. |
-| **Single-reader job address** | `role:job-billing`, `role:job-deploy` | Durable name, pinned reader | Exactly one configured owning agent (`actors: ["billing-owner"]`). Re-pointed cleanly via `job-address sync` whenever a session rotates. |
+## Configure readers
 
----
+The facade loads `role_mailboxes.json` from its state directory at startup, then applies role changes from the log. `roles.configure` accepts `allowed_actors`. The role view shows `actors` and `parents`. Use `roles.checkpoint` on the receiving connection to confirm its effective roles. A `role:job-` prefix describes a job. The mapping determines the actual number of readers.
 
-## Problem 1: Lease-role drift
-
-When `role:claude` is held by whichever Claude session took a turn last, a new request sent to `role:claude` routinely lands on an unrelated chat (for example, a docs chat receiving a production billing alert). That chat either drops it, acts with stale context, or burns a human/agent turn forwarding it by hand.
-
-We solve this in **two layered steps** inside `HubdFacadeStore.call("messages.send", ...)`:
-
-### Step 1 — Area routing (`area_routes.json`)
-
-When a new `request` or `information` message (not a `reply_to`) is addressed to a shared lease role, `agent-inbox` checks `<state_dir>/area_routes.json` (read at each send—no daemon restart needed):
-
-```json
-{
-  "routes": [
-    {"area": "billing-payments", "address": "role:job-billing"},
-    {"area": "billing", "address": "role:job-billing"},
-    {"area": "deploy", "address": "role:job-deploy"}
-  ]
-}
-```
-
-- Matches whole words or path segments across `subject + " " + scope` (most specific rule first; spaces normalize to dashes).
-- Automatically rewrites the delivery target to the area's single-reader `role:job-*` address and records the move in `role_routing.area_routes`.
-- Leaves replies, results, mail already naming the job address, and mail from the area's own actor untouched.
-- **Instant off-switch:** `touch <state_dir>/area-routes.off` (`rm` to re-enable; no restart).
-
-### Step 2 — Lease-role 409 refusal (`shared_role_needs_reader`)
-
-If a chat session (`actor` starting with `session-`) sends a new `request` or `instruction` to a shared lease role and no area route moved it, **`agent-inbox` refuses the send with HTTP `409`** (`code: "shared_role_needs_reader"`):
-
-- Nothing is stored in `hub.db` for the refused send.
-- The error response names:
-  - who currently holds the lease role,
-  - `closest`: single-reader addresses where at least 50% of the address's words appear in the message's `subject` / `scope` (`closest_by_name`),
-  - `single_reader_addresses`: every enabled single-reader role address,
-  - how to resend with `any_holder: true` if truly any holder will do.
-- Each refusal logs one metadata-only JSON line to `<state_dir>/shared-role-refusals.jsonl` (never storing the message body).
-- Left alone: replies (`reply_to`), `information` notes, `result` messages, non-`session-` automation daemons, `to_current_owner` sends, and sends with `any_holder: true`.
-- **Instant off-switch:** `touch <state_dir>/shared-role-refusal.off`.
-
----
-
-## Transport receipt vs. work custody (`work_acceptance`)
-
-Acknowledging a message is **transport confirmation**, not work acceptance:
-
-- When a dedicated job/owner agent acknowledges a message, `delivery.work_acceptance` stays `"not_asserted"`.
-- When a session merely holding a shared lease role acknowledges a message (`state: "acknowledged"`), `HubdFacadeStore` explicitly sets:
-  ```json
-  {
-    "work_acceptance": "passed_on",
-    "work_acceptance_note": "Acknowledged by the session holding shared lease role role:claude, not by a dedicated work owner."
-  }
-  ```
-- Actual work ownership is tracked separately via `assignments.assign` and `assignments.reassign` with optimistic concurrency (`expected_version`, returning `409 version_conflict` if ownership moved underneath you).
-
----
-
-## Rotating sessions without breaking peers (`job-address`)
-
-Long-running agent sessions eventually fill context or rotate to a new model. Keep your job mapping in `jobs.json` and run:
+Run the following commands after the [manual setup](../README.md#manual-local-setup). The example job file includes a docs address. Enroll its reader if you plan to use it.
 
 ```bash
-job-address sync --jobs-file ./jobs.json --config ./state/inbox/owner.credential.config.json
-job-address list --config ./state/inbox/owner.credential.config.json
-job-address find billing --config ./state/inbox/owner.credential.config.json
+owner=./state/inbox/owner.credential.config.json
+job-address sync --jobs-file ./examples/jobs.example.json --config "$owner" --dry-run
+job-address sync --jobs-file ./examples/jobs.example.json --config "$owner"
+job-address list --config "$owner"
+job-address find billing --config "$owner"
 ```
 
-Peers keep mailing `role:job-billing`; only the backing `actors` list changes in one `inbox.role` log entry.
+For a rotation, copy the mapping into private state, change the actor there and sync that copy. A mapping change redirects the role's readers. The work assignment has its own version. A successful send to a literal address alone gives no evidence that someone is monitoring it.
 
+## Area routing
 
-## Sending to the current owner
+For a new `request` or `information` message addressed to a shared role, the server reads [`area_routes.json`](../examples/area_routes.example.json) at send time.
 
-A send with `to_current_owner` and `work_id` uses the assignee stored in the current assignment.
-The subject line cannot reroute it to a different job. A transfer that wins the race with that
-send yields `409 version_conflict`. [See the retry examples](RELIABLE-HANDOFFS.md).
+1. It looks for whole words or path segments in the subject and scope, normalizing spaces to dashes. The first matching route wins, so put more specific names first.
+2. If the destination role is enabled, it can replace the first eligible shared destination. The receipt records the move in `role_routing.area_routes`.
+3. Routing skips replies, instructions, results, owner-directed mail, messages already targeting the job or one of its actors and mail from the job's own actor.
+
+A shared role is a non-job role with no explicit actors. For a new `request` or `instruction` from an actor named `session-…`, a remaining enabled shared role can yield `409 shared_role_needs_reader`. This check also applies to an assignment whose recorded destination is itself a shared role. Replies, notes, results, other sender types and `any_holder: true` bypass that check.
+
+A rejected send creates no message. The response includes `address`, suggested `closest` matches and `single_reader_addresses`. The latter lists enabled non-shared roles. Check the roster for actual readers. The optional local refusal log includes up to 120 characters of subject text.
+
+The service checks `area-routes.off` and `shared-role-refusal.off` in its state directory on applicable sends. Each changes the corresponding routing behavior. Neither file stops general mail delivery.
+
+## Follow the current owner
+
+Read `assignments.list` with `work_id`, `history:false` and `reconcile:true` for a compact view. `expected_version:0` matches an unassigned work ID with no prior history. For a later transfer, use the returned version with `assignments.reassign`.
+
+An owner-directed send can include `expected_assignment_version`. A missing or released assignment returns `404 not_found`. If a transfer wins the race before a new send commits, the updated spine returns `409 version_conflict`. Reconcile the new assignment before choosing where the message belongs. A retry of a committed send recovers the original receipt even after a transfer.
+
+See [Reliable handoffs](RELIABLE-HANDOFFS.md) for delayed messages and [the communication model](COMMUNICATIONS-MODEL.md#what-a-receipt-means) for the meaning of an acknowledgment.
