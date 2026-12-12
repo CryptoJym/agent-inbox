@@ -54,6 +54,17 @@ GET /events?since=<seq>&kind=inbox.&format=json&timeout=25
 - **While running:** a background daemon thread long-polls `GET /events` so writes from any other machine or process appear in memory within milliseconds.
 - **On mutation:** appends structured `inbox.message`, `inbox.ack`, `inbox.assignment`, `inbox.role`, `inbox.discovery`, `inbox.grant`, or `inbox.agent` events to `hubd /log` with deterministic `dedup_key` values.
 
+The spine creates a small `log_requests` lookup table on the first write with a request key.
+It stores a hash of the actor and request ID plus the committed sequence number. A resource key,
+such as the next version of a work assignment, competes independently of this request key.
+One SQLite transaction checks both keys and records the winning event. An owner-directed send
+also checks for the next assignment version inside that transaction. Existing log bodies and
+the hash chain stay intact.
+
+`GET /health` includes a `projection` object with the cursor, last observed head, age of the
+last successful read and any read failure. A process can answer HTTP while its log view is
+catching up. [Reliable handoffs](RELIABLE-HANDOFFS.md) describes how clients handle this.
+
 ### Transport surfaces
 
 - **HTTP (`agent-inbox serve`):** `GET /health` and `POST /v1/call` with constant-time SHA-256 Bearer authentication and 128 KiB request cap. Explicitly refuses `0.0.0.0`, `::`, and `*`.

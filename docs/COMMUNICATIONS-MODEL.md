@@ -30,11 +30,15 @@ Our system runs on the opposite model—**one owner per problem, direct peer-to-
 `messages.send` supports four message kinds:
 
 - **`request`**: Ask a single-reader role to do work or answer a question. Refused (`409`) if sent by a chat session to an ambiguous shared lease role.
-- **`instruction`**: Scoped directive carrying authority (e.g., from an owner or parent lineage). Also refused (`409`) if sent to a shared lease role without `any_holder: true`.
+- **`instruction`**: A directive can carry a scoped grant reference. The recipient can inspect its current evidence with `messages.get` and `reconcile: true`. Also refused (`409`) if sent to a shared lease role without `any_holder: true`.
 - **`information`**: Passive context or FYI. Preserves the recipient's current work; set `quiet: true` if it should ride along on the next natural turn without ringing any bell.
 - **`result`**: Completion report returning evidence/artifacts to the requester or parent (often paired with `reply_to`).
 
 ### Delivery lifecycle
+
+Polling leaves a delivery pending until its acknowledgment. A recipient can check for later
+corrections and the current owner with [a handoff snapshot](RELIABLE-HANDOFFS.md#read-delayed-mail).
+
 
 ```text
 messages.send ──► queued ──► messages.get / poll ──► messages.ack(acknowledged) ──► messages.ack(resolved)

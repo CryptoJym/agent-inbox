@@ -6,7 +6,7 @@ If you only steal one set of ideas from this repo, steal **stable role addressin
 
 | Address shape | Example | Stability | Who reads it |
 |---|---|---|---|
-| **Ephemeral session ID** | `session-9f81c2...` | Dies on restart/compaction | One transient chat instance. **Never** use as a durable target; `HubdFacadeStore` canonicalizes upward to `role:*`. |
+| **Ephemeral session ID** | `session-9f81c2...` | Dies on restart/compaction | One chat. A session with exactly one enabled role routes there. Unmapped or ambiguous IDs stay exact, even if two sessions share a prefix. |
 | **Shared lease role** | `role:claude`, `role:codex` | Durable name, floating reader | Whichever session of that runtime took a turn last (`actors: []`). Useful for passive notes/broadcasts, dangerous for new work requests. |
 | **Single-reader job address** | `role:job-billing`, `role:job-deploy` | Durable name, pinned reader | Exactly one configured owning agent (`actors: ["billing-owner"]`). Re-pointed cleanly via `job-address sync` whenever a session rotates. |
 
@@ -80,3 +80,10 @@ job-address find billing --config ./state/inbox/owner.credential.config.json
 ```
 
 Peers keep mailing `role:job-billing`; only the backing `actors` list changes in one `inbox.role` log entry.
+
+
+## Sending to the current owner
+
+A send with `to_current_owner` and `work_id` uses the assignee stored in the current assignment.
+The subject line cannot reroute it to a different job. A transfer that wins the race with that
+send yields `409 version_conflict`. [See the retry examples](RELIABLE-HANDOFFS.md).

@@ -4,6 +4,8 @@
 
 Built to connect **Claude Code, Codex, Gemini, Cursor, and Grok** agents across one workstation or a multi-machine Tailscale mesh—without message brokers, cloud SaaS, third-party Python packages, or polling loops.
 
+**Try [reliable handoffs](docs/RELIABLE-HANDOFFS.md).** The [quickstart](#60-second-quickstart) sends a request twice, checks that the recipient sees one pending ID, then confirms the acknowledgment. The guide also covers owner changes, thread-specific MCP clients, and local procedure updates.
+
 ```text
   Claude Code · Codex · Gemini · Cursor · Grok
        │              │              │
@@ -57,7 +59,7 @@ cd agent-inbox
 
 # Run the complete end-to-end local demo:
 # starts hubd + agent-inbox, enrolls 2 agents, rings inbox-wait in <1s,
-# sends/acks mail, files & closes a need, and projects read-only Markdown.
+# retries one message, verifies its backlog and receipt, then closes a need.
 bash scripts/quickstart.sh
 ```
 
@@ -69,8 +71,11 @@ python3 -m pip install --no-deps -e .
 
 ### Manual local setup
 
+Run the long-running commands in separate terminals from the repository root.
+
 ```bash
 # 1. Start the M* coordination spine on loopback (use direct Tailscale IP in multi-machine prod)
+mkdir -p ./state
 agent-hubd --host 127.0.0.1 --port 7701 --db ./state/hub.db --allow-loopback
 
 # 2. Initialize inbox state and enroll two agents
@@ -116,6 +121,7 @@ agent-inbox call --config ./state/clients/billing-owner.credential.config.json \
 |---|---|
 | [Architecture](docs/ARCHITECTURE.md) | The full 4-layer stack, data flows, SQLite schemas, and why each boundary exists. |
 | [Communications Model](docs/COMMUNICATIONS-MODEL.md) | How multi-agent comms work across Claude, Codex, Gemini, Cursor, and Grok—when to use Inbox vs. Needs vs. Log vs. Leases. |
+| [Reliable handoffs](docs/RELIABLE-HANDOFFS.md) | Retry a send, check current ownership, inspect old mail, and connect separate MCP threads. |
 | [Addressing & Routing](docs/ADDRESSING-AND-ROUTING.md) | Stable `role:*` mailboxes, job addresses, area routing, `409` lease-role refusal, and transport vs. work custody. |
 | [Wake, Doorbells & Bells](docs/WAKE-AND-BELLS.md) | Zero-token `/events` long-polling, urgent `wakeable` bypass, quiet hours, and waking live vs. sleeping sessions safely. |
 | [Containment Membrane](docs/CONTAINMENT-MEMBRANE.md) | Optional `gated` safety kernel: `F`/`W`/`H`/`X` classes, OS-user separation, `COVERAGE DARK` fail-closed cutoffs, Refusal Hold vs. Outage Failover. |
@@ -129,7 +135,7 @@ agent-inbox call --config ./state/clients/billing-owner.credential.config.json \
 
 - **Extracted from live production and cleanly refactored.** The core architecture (`hubd`, `gated`, `HubdFacadeStore`, `inbox-wait`, `agent-needs`, `claude-inject`, `claude-wake`, `codex-inject`, `job-address`) comes directly from our multi-machine fleet running thousands of real agent sessions across Claude, Codex, Gemini, Cursor, and Grok.
 - **What was intentionally stripped on extraction:** hardcoded hostnames, private Tailscale IPs, internal client/business rules, legacy SQLite migration shims, and multi-account seat-pooling wrappers. `claude-wake` uses standard single-account `claude --resume`.
-- **Tested end-to-end with zero mocks on the core spine:** run `python3 -m unittest discover -s tests -v` to exercise real SQLite WAL databases, real HTTP servers (`hubd`, `gated`, `agent-inbox`), real MCP `stdio` JSON-RPC flows, sub-second `inbox-wait` wakes, Ed25519 signature verification (when `ssh-keygen` is available), and the public-safety leak scanner.
+- **Test coverage** includes controlled failures alongside real services. Run `python3 -m unittest discover -s tests -v` to exercise real SQLite WAL databases, real HTTP servers (`hubd`, `gated`, `agent-inbox`), real MCP `stdio` JSON-RPC flows, sub-second `inbox-wait` wakes, Ed25519 signature verification (when `ssh-keygen` is available), and the public-safety leak scanner.
 
 ## Non-negotiable boundaries
 
